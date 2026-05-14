@@ -1,0 +1,18 @@
+# AI tools
+.claude
+
+# Rust
+/target
+**/*.rs.bk
+Cargo.lock.bak
+
+# macOS
+.DS_Store
+*.swp
+
+# Xcode
+platforms/macos/build/
+platforms/macos/DerivedData/
+platforms/macos/Generated/
+platforms/macos/*.xcodeproj/project.xcworkspace/xcuserdata/
+platforms/macos/*.xcodeproj/xcuserdata/
