@@ -42,7 +42,15 @@ swift-bridge-build = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+# Also a build-dep (above); listed here so the `build-macos-package` example
+# can use it. Cargo de-duplicates internally.
+swift-bridge-build = "0.1"
 
 [[example]]
 name = "smoke"
 path = "examples/smoke.rs"
+
+[[example]]
+name = "build-macos-package"
+path = "examples/build-macos-package.rs"
+required-features = ["swift"]

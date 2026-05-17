@@ -1,14 +1,22 @@
 # tinypipe — macOS app
 
-SwiftUI menu-bar app that links the Rust `tinypipe-core` agent via an
-`xcframework` produced by [swift-bridge](https://github.com/chinedufn/swift-bridge).
+SwiftUI menu-bar app that links the Rust `tinypipe-core` agent via a
+self-contained Swift Package produced by
+[swift-bridge](https://github.com/chinedufn/swift-bridge)'s
+`create_package` helper.
+
+Requires a full Xcode install with an active `xcode-select` pointer —
+swift-bridge calls `xcodebuild -create-xcframework` internally when
+assembling the package. Verify with `xcode-select -p`; switch via
+`sudo xcode-select -s /Applications/Xcode.app/Contents/Developer` if it
+points at the bare Command Line Tools.
 
 ## Quick start
 
 ```bash
-# 1. From the repo root: build the universal staticlib + xcframework and
-#    refresh the generated Swift wrappers.
-./platforms/macos/scripts/build-xcframework.sh
+# 1. From the repo root: build the universal staticlib and assemble the
+#    self-contained TinypipeCore Swift Package.
+./platforms/macos/scripts/build-macos-package.sh
 
 # 2. From this directory: build and run the SwiftUI app.
 cd platforms/macos
@@ -27,36 +35,27 @@ Enter), and the agent transitions to **Connected**.
 
 ```
 platforms/macos/
-├── Package.swift                       # SPM manifest (3 targets, see below)
-├── TinypipeCore.xcframework/           # built by build-xcframework.sh (gitignored)
+├── Package.swift                       # consumer SPM manifest (one dep, one target)
+├── TinypipeCore/                       # auto-generated Swift Package (gitignored)
+│   ├── Package.swift                   #   wraps the xcframework + Swift wrappers
+│   ├── RustXcframework.xcframework/    #   universal libtinypipe_core.a + headers
+│   └── Sources/TinypipeCore/           #   swift-bridge generated Swift wrappers
 ├── Sources/
-│   ├── TinypipeCoreSwift/              # swift-bridge generated wrappers
-│   │   ├── Placeholder.swift           # the only file checked in
-│   │   ├── SwiftBridgeCore.swift       # produced by build-xcframework.sh (gitignored)
-│   │   └── TinypipeCore.swift          # produced by build-xcframework.sh (gitignored)
-│   └── TinypipeApp/                    # the SwiftUI app
+│   └── TinypipeApp/                    # the hand-written SwiftUI app
 │       ├── TinypipeApp.swift           # @main, MenuBarExtra, Window scenes
 │       ├── AgentObservable.swift       # @Observable wrapper over AgentHandle
 │       ├── PairWindow.swift            # focused TextField for the typed token
 │       └── SettingsWindow.swift        # autostart toggle + status pane
 └── scripts/
-    └── build-xcframework.sh            # cargo + lipo + xcodebuild → xcframework
+    └── build-macos-package.sh          # cargo + lipo + create_package → TinypipeCore/
 ```
-
-The three SPM targets:
-
-| Target              | Kind             | Source                                        |
-|---------------------|------------------|-----------------------------------------------|
-| `TinypipeCore`      | `binaryTarget`   | `TinypipeCore.xcframework` on disk            |
-| `TinypipeCoreSwift` | `target`         | `Sources/TinypipeCoreSwift/*.swift`           |
-| `TinypipeApp`       | `executableTarget` | `Sources/TinypipeApp/*.swift`               |
 
 ## Rebuilding after Rust changes
 
 If you touch any file under `crates/tinypipe-core/`, re-run
-`./platforms/macos/scripts/build-xcframework.sh` to refresh the staticlib +
-generated wrappers. SPM will then see new symbol versions next time you
-`swift build`.
+`./platforms/macos/scripts/build-macos-package.sh` to refresh the staticlib +
+generated wrappers. SPM picks up the regenerated `TinypipeCore` package on the
+next `swift build`.
 
 ## Open follow-ups
 

@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+#
+# Build the TinypipeCore Swift Package (self-contained xcframework + Swift
+# wrappers) consumed by platforms/macos/Package.swift.
+#
+# Outputs:
+#   platforms/macos/build/universal/libtinypipe_core.a   (lipo'd staticlib)
+#   platforms/macos/TinypipeCore/                        (Swift Package)
+#     ├── Package.swift
+#     ├── RustXcframework.xcframework/
+#     └── Sources/TinypipeCore/                          (generated Swift)
+#
+# Usage:
+#   ./platforms/macos/scripts/build-macos-package.sh         # release (default)
+#   ./platforms/macos/scripts/build-macos-package.sh debug   # debug
+#
+# Requirements:
+#   - macOS Command Line Tools (`lipo`)
+#   - Full Xcode (`xcodebuild`) + active xcode-select pointer — swift-bridge's
+#     create_package shells out to `xcodebuild -create-xcframework` internally.
+#   - Rust toolchain with rustup; aarch64- and x86_64-apple-darwin targets
+#     (this script installs them on demand).
+
+set -euo pipefail
+
+PROFILE="${1:-release}"
+case "$PROFILE" in
+    debug|release) ;;
+    *) echo "usage: $0 [debug|release]"; exit 1 ;;
+esac
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+BUILD_DIR="$REPO_ROOT/platforms/macos/build"
+PACKAGE_DIR="$REPO_ROOT/platforms/macos/TinypipeCore"
+
+cd "$REPO_ROOT"
+
+echo "==> Ensuring rust targets are installed"
+for target in aarch64-apple-darwin x86_64-apple-darwin; do
+    if ! rustup target list --installed | grep -q "^$target$"; then
+        rustup target add "$target"
+    fi
+done
+
+CARGO_FLAGS=(--package tinypipe-core --features swift)
+case "$PROFILE" in
+    release) CARGO_FLAGS+=(--release); BUILD_SUBDIR="release" ;;
+    debug)   BUILD_SUBDIR="debug" ;;
+esac
+
+# Pin the deployment target to match Package.swift's .macOS(.v14). Without
+# this the staticlib is built against the host SDK and the linker warns
+# about a too-new platform version.
+export MACOSX_DEPLOYMENT_TARGET=14.0
+
+echo "==> Building tinypipe-core staticlib for aarch64-apple-darwin"
+cargo build "${CARGO_FLAGS[@]}" --target aarch64-apple-darwin
+
+echo "==> Building tinypipe-core staticlib for x86_64-apple-darwin"
+cargo build "${CARGO_FLAGS[@]}" --target x86_64-apple-darwin
+
+rm -rf "$BUILD_DIR" "$PACKAGE_DIR"
+mkdir -p "$BUILD_DIR/universal"
+
+echo "==> Producing universal staticlib via lipo"
+UNIVERSAL_LIB="$BUILD_DIR/universal/libtinypipe_core.a"
+lipo -create \
+    "target/aarch64-apple-darwin/$BUILD_SUBDIR/libtinypipe_core.a" \
+    "target/x86_64-apple-darwin/$BUILD_SUBDIR/libtinypipe_core.a" \
+    -output "$UNIVERSAL_LIB"
+
+echo "==> Packaging TinypipeCore Swift Package via swift_bridge_build::create_package"
+EXAMPLE_FLAGS=(--package tinypipe-core --features swift --example build-macos-package)
+case "$PROFILE" in release) EXAMPLE_FLAGS+=(--release) ;; esac
+cargo run "${EXAMPLE_FLAGS[@]}" -- "$UNIVERSAL_LIB"
+
+echo "==> Done"
+echo
+echo "Artifacts:"
+echo "  $PACKAGE_DIR"
+echo
+echo "Next: from platforms/macos/, run \`swift run TinypipeApp\`"

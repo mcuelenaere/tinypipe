@@ -7,7 +7,7 @@
 
 import Combine
 import Foundation
-import TinypipeCoreSwift
+import TinypipeCore
 
 /// Mirror of `tinypipe_core::agent::AgentStateKind`. The Rust side returns
 /// the kind as a lower-case string; we decode into this enum for type-safe
