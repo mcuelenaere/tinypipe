@@ -16,6 +16,13 @@ crate-type = ["rlib", "staticlib"]
 [dependencies]
 tinypipe-core = { path = "../../../crates/tinypipe-core" }
 swift-bridge = "0.1"
+# Routes Rust `tracing` events to Apple's unified logging system
+# (`os_log`). LSUIElement / menu-bar apps don't have a visible stderr
+# when launched from Finder, so writing to stdout/stderr drops logs on
+# the floor — `os_log` shows them in Console.app and `log stream`.
+tracing = "0.1"
+tracing-subscriber = "0.3"
+tracing-oslog = "0.3"
 
 [build-dependencies]
 swift-bridge-build = "0.1"

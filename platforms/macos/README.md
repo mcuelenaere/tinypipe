@@ -178,6 +178,27 @@ distribute, swap the identity for a Developer ID Application certificate
 and run the resulting `.app` through `notarytool submit` + `stapler
 staple` — out of scope of this script.
 
+## Reading the logs
+
+The agent's Rust-side tracing events flow into Apple's unified logging
+system under `subsystem == app.tinypipe`, so a menu-bar / LSUIElement
+launch (no terminal) still leaves you a paper trail. Three ways to read:
+
+```bash
+# Live tail (filtered to our subsystem)
+log stream --predicate 'subsystem == "app.tinypipe"' --info
+
+# Look back at the last 5 minutes
+log show --predicate 'subsystem == "app.tinypipe"' --info --last 5m
+
+# Or open Console.app, search for "subsystem:app.tinypipe"
+```
+
+For developer iteration in a shell, `RUST_LOG=tinypipe_core=debug` (and
+similar filters) is honored at agent startup just like with the smoke
+binary; the level filter applies to the os_log output too. Default
+filter when `RUST_LOG` is unset: `tinypipe_core=info,tinypipe_macos_ffi=info`.
+
 ## Open follow-ups
 
 - Make `build-macos-package.sh` a pre-build phase in the Xcode project so

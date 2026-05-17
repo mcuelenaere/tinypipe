@@ -19,6 +19,8 @@
 // that we have no way to fix without monkey-patching the macro output.
 #![allow(clippy::unnecessary_cast)]
 
+mod logger;
+
 use tinypipe_core::{Agent, AgentStateKind, AgentStateView};
 
 /// Encode an [`AgentStateView`] as a plain string. Swift parses with a small
@@ -92,6 +94,10 @@ pub struct AgentHandle {
 
 impl AgentHandle {
     pub fn new() -> AgentHandle {
+        // Route tracing → os_log BEFORE `Agent::start()` runs its own
+        // `try_init` on a stderr fmt subscriber (which would otherwise
+        // win the race + black-hole logs in the LSUIElement app).
+        logger::install();
         AgentHandle {
             inner: Some(Agent::start()),
         }
