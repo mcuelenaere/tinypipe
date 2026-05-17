@@ -33,9 +33,12 @@ rustls-pki-types = "1"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 http = "1"
-# Cross-platform interface + address enumeration for IPv6 link-local
-# discovery. Linux: getifaddrs(3). macOS: same. Windows: GetAdaptersAddresses.
-if-addrs = "0.15"
+# libc::if_nametoindex — turns an interface name like "en7" into the scope
+# id we need for `connect()` to a link-local IPv6 address. Already in the
+# transitive dep graph via tokio/rustls; listing it here so the call site
+# can use it directly.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

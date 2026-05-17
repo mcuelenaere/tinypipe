@@ -1,14 +1,16 @@
 //! tinypipe-core: the agent runtime.
 //!
-//! This crate owns the host-side I/O for the JetKVM clipboard channel. As of
-//! the CDC-NCM migration the engine inside [`Agent`] is a stub — the
-//! discovery / TLS-WebSocket transport / `Envelope` state machine land in
-//! later phases. The public API ([`Agent::start`], [`Agent::state`],
-//! [`Agent::submit_token`], [`Agent::forget_token`], [`Agent::set_autostart`])
-//! is unchanged so the platform UIs (macOS Swift, Windows nwg, Linux GTK4)
-//! keep working through the migration.
+//! Owns the host-side I/O for the JetKVM clipboard channel: discovery on
+//! IPv6 link-local, the TLS-WebSocket transport, the `Envelope` state
+//! machine, the clipboard bridge + offer/request driver, the OS keychain
+//! token store, and the autostart plumbing.
+//!
+//! `unsafe` is `deny`ed at the crate root rather than `forbid`den so the
+//! one libc FFI we need — `if_nametoindex` for translating an interface
+//! name into a scope id — can be `#[allow]`ed locally with a safety
+//! comment. Every other module stays unsafe-free.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
 pub mod agent;

@@ -35,6 +35,7 @@ use std::net::Ipv6Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{ClientConfig, RootCertStore, SignatureScheme};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
@@ -49,9 +50,10 @@ use tracing::{debug, trace, warn};
 /// JetKVM relay listening port. Static per the spec.
 pub const RELAY_PORT: u16 = 7782;
 
-/// Per the spec: `/info` is unauthenticated, returns
-/// `{product, device_id, protocol_version}` JSON. We use the same struct
-/// to deserialize the response body.
+/// `/info` response shape: `{product, device_id, protocol_version}` JSON
+/// per the spec. `device_id` is required — older firmware that omitted it
+/// is intentionally rejected at decode time so we never use `""` as a
+/// keychain account / cache key by accident.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 pub struct JetKvmInfo {
     pub product: String,
@@ -92,11 +94,18 @@ pub enum DiscoveryError {
     UnsupportedVersion { got: u32 },
 }
 
-/// Trait covering "list the link-local peers reachable on a given host
-/// interface". Production code uses [`SystemLinkLocalScanner`] which shells
-/// out to per-OS commands; tests inject a static map.
+/// Returns every `(interface, link-local peer)` pair the host's IPv6
+/// neighbor cache knows about. Production code uses
+/// [`SystemLinkLocalScanner`] which shells out to per-OS commands; tests
+/// inject a [`StaticScanner`].
+///
+/// Note: returning the full list in one shot (rather than per-interface)
+/// matches how the OS tools (`ndp -an` on macOS, `ip -6 neigh show` on
+/// Linux) report. It also sidesteps `if-addrs`'s macOS quirk of dropping
+/// IPv6 link-locals from `getifaddrs(3)` output — we never need to ask
+/// "which interfaces have an fe80 address" ourselves.
 pub trait LinkLocalScanner: Send + Sync {
-    fn peers(&self, interface: &str) -> Vec<Ipv6Addr>;
+    fn candidates(&self) -> Vec<(String, Ipv6Addr)>;
 }
 
 /// A scanner that always returns the same fixed list — handy for `--target`
@@ -104,12 +113,8 @@ pub trait LinkLocalScanner: Send + Sync {
 pub struct StaticScanner(pub Vec<(String, Ipv6Addr)>);
 
 impl LinkLocalScanner for StaticScanner {
-    fn peers(&self, interface: &str) -> Vec<Ipv6Addr> {
-        self.0
-            .iter()
-            .filter(|(iface, _)| iface == interface)
-            .map(|(_, addr)| *addr)
-            .collect()
+    fn candidates(&self) -> Vec<(String, Ipv6Addr)> {
+        self.0.clone()
     }
 }
 
@@ -140,36 +145,36 @@ impl Discovery {
         Self { scanner, config }
     }
 
-    /// Walk all up host interfaces with at least one IPv6 link-local address;
-    /// for each, ask the scanner for `fe80::` neighbors and `/info`-probe
-    /// them. Returns every responder whose `product == "JetKVM"`.
+    /// Ask the scanner for every (interface, link-local peer) pair the
+    /// kernel's IPv6 neighbor cache knows about, filter out interfaces
+    /// that can't reasonably host a JetKVM, then `/info`-probe each
+    /// candidate concurrently. Returns every responder whose
+    /// `product == "JetKVM"`.
     ///
-    /// Probes run sequentially per interface but concurrently across
-    /// interfaces (one task per (iface, peer) pair). The 2 s probe timeout
-    /// caps the worst case to ~2 s + epsilon when no JetKVM is plugged in.
+    /// The 2 s per-probe timeout caps the worst case to ~2 s + epsilon
+    /// (probes run concurrently within a single task).
     pub async fn discover_candidates(&self) -> Vec<Candidate> {
-        let interfaces = host_interfaces_with_ipv6_linklocal();
+        let all = self.scanner.candidates();
+        let candidates: Vec<_> = all
+            .into_iter()
+            .filter(|(iface, _)| is_plausible_jetkvm_interface(iface))
+            .collect();
         trace!(
-            count = interfaces.len(),
-            "host interfaces with IPv6 link-local"
+            count = candidates.len(),
+            "candidates after interface filter"
         );
 
         let mut probes = Vec::new();
-        for iface in &interfaces {
-            for peer in self.scanner.peers(iface) {
-                let iface = iface.clone();
-                let timeout = self.config.probe_timeout;
-                probes.push(async move {
-                    let outcome = probe_info(&iface, peer, timeout).await;
-                    (iface, peer, outcome)
-                });
-            }
+        for (iface, peer) in candidates {
+            let timeout = self.config.probe_timeout;
+            probes.push(async move {
+                let outcome = probe_info(&iface, peer, timeout).await;
+                (iface, peer, outcome)
+            });
         }
 
+        let results = join_all(probes).await;
         let mut out = Vec::new();
-        // We run probes concurrently with a small `FuturesUnordered`-style
-        // pattern — but to keep deps minimal we just use `join_all`.
-        let results = futures_join_all(probes).await;
         for (iface, peer, outcome) in results {
             match outcome {
                 Ok(info) => {
@@ -189,22 +194,20 @@ impl Discovery {
     }
 }
 
-/// Walk `if-addrs::get_if_addrs()` and return the names of every interface
-/// that's up and has at least one fe80::/10 address on it. The "up" check
-/// is implicit — `if-addrs` only returns up interfaces.
-pub fn host_interfaces_with_ipv6_linklocal() -> Vec<String> {
-    let Ok(addrs) = if_addrs::get_if_addrs() else {
-        return Vec::new();
-    };
-    let mut names = std::collections::BTreeSet::new();
-    for ifa in addrs {
-        if let std::net::IpAddr::V6(v6) = ifa.ip() {
-            if v6.segments()[0] & 0xffc0 == 0xfe80 {
-                names.insert(ifa.name);
-            }
-        }
+/// Predicate that filters out interfaces that can never host a JetKVM:
+/// loopback, Apple AWDL (`awdl0` / `llw0`), and VPN tunnels (`utun*`,
+/// `tun*`, `tap*`). Everything else (`en*`, `usb*`, `eth*`, etc.) passes.
+fn is_plausible_jetkvm_interface(iface: &str) -> bool {
+    if iface == "lo0" || iface == "lo" {
+        return false;
     }
-    names.into_iter().collect()
+    if iface.starts_with("utun") || iface.starts_with("tun") || iface.starts_with("tap") {
+        return false;
+    }
+    if iface.starts_with("awdl") || iface.starts_with("llw") {
+        return false;
+    }
+    true
 }
 
 /// Probe one peer's `/info`. Returns the parsed [`JetKvmInfo`] on success.
@@ -326,31 +329,31 @@ fn parse_status_code(status_line: &str) -> Result<u16, DiscoveryError> {
         .map_err(|_| DiscoveryError::BadResponse("status code is not numeric"))
 }
 
-/// Look up the kernel scope_id for a named interface. Used to build a
-/// zoned IPv6 SocketAddrV6 so the kernel routes via that NIC.
+/// Look up the kernel scope_id for a named interface. Required for
+/// `connect()` to a link-local IPv6 address — without it macOS won't know
+/// which NIC to route through and the connect fails with `EHOSTUNREACH`.
 pub fn scope_id_for(interface: &str) -> Option<u32> {
-    // `if-addrs` doesn't expose scope ids; fall back to libc/if_nametoindex
-    // on Unix and ConvertInterfaceNameToLuid on Windows. We use the libc
-    // entry on the *nix family and accept that Windows currently falls back
-    // to scope=0 (which is fine if there's only one IPv6 NIC).
     #[cfg(unix)]
     {
         use std::ffi::CString;
-        let c = CString::new(interface).ok()?;
-        // SAFETY: `if_nametoindex` reads a NUL-terminated string and returns
-        // a u32. Zero means "not found". This crate has `#![forbid(unsafe_code)]`
-        // at the crate root, so we route through libc's safe wrapper provided
-        // by the `if-addrs` crate or — since `if-addrs` doesn't expose it —
-        // we just use a small `cfg`-gated unsafe-elsewhere helper. For now we
-        // accept scope_id=0 which the kernel resolves via the routing table
-        // for link-locals as long as exactly one NIC has the prefix.
-        // TODO: pull in `nix` for `if_nametoindex` once a follow-up commit
-        // wires up the cross-iface case.
-        let _ = c;
-        None
+        let name = CString::new(interface).ok()?;
+        // SAFETY: `libc::if_nametoindex` reads a NUL-terminated C string
+        // (provided by CString, which guarantees the terminator) and returns
+        // a u32 — `0` is the documented "no such interface" sentinel. No
+        // memory is allocated by libc; `name` outlives the call.
+        #[allow(unsafe_code)]
+        let idx = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if idx == 0 {
+            None
+        } else {
+            Some(idx)
+        }
     }
     #[cfg(not(unix))]
     {
+        // Windows: TODO — translate via ConvertInterfaceNameToLuid +
+        // ConvertInterfaceLuidToIndex. Single-NIC IPv6 setups still work
+        // with scope_id=0 because there's no ambiguity.
         let _ = interface;
         None
     }
@@ -427,39 +430,28 @@ impl ServerCertVerifier for NoCertificateVerification {
     }
 }
 
-/// Tiny ad-hoc `join_all` so we don't pull in `futures-util` just for this.
-/// Awaits a `Vec<impl Future<Output = T>>` sequentially and returns the outputs
-/// — for ≤ a dozen probes that's fine; concurrency would only matter once we
-/// scale to dozens of interfaces, which we don't.
-async fn futures_join_all<F: std::future::Future>(futs: Vec<F>) -> Vec<F::Output> {
-    let mut out = Vec::with_capacity(futs.len());
-    for f in futs {
-        out.push(f.await);
-    }
-    out
-}
-
 /// Production scanner that shells out to per-OS neighbor-table commands.
-/// Each platform parses unprivileged tool output:
+/// Each platform's output already lists the interface column, so a single
+/// invocation yields the full `(iface, peer)` set:
 ///
-/// - Linux: `ip -6 -o neigh show dev <iface>`
-/// - macOS: `ndp -an` (filtered to the requested interface)
-/// - Windows: TODO (currently returns empty; falls back to manual pairing).
+/// - Linux: `ip -6 -o neigh show`
+/// - macOS: `ndp -an`
+/// - Windows: TODO (currently returns empty; falls back to manual pairing
+///   or a cached candidate from a prior successful run).
 pub struct SystemLinkLocalScanner;
 
 impl LinkLocalScanner for SystemLinkLocalScanner {
-    fn peers(&self, interface: &str) -> Vec<Ipv6Addr> {
+    fn candidates(&self) -> Vec<(String, Ipv6Addr)> {
         #[cfg(target_os = "linux")]
         {
-            linux::peers(interface)
+            linux::candidates()
         }
         #[cfg(target_os = "macos")]
         {
-            macos::peers(interface)
+            macos::candidates()
         }
         #[cfg(target_os = "windows")]
         {
-            let _ = interface;
             warn!(
                 "Windows neighbor-table discovery is not implemented yet; \
                  use a cached candidate from a prior successful pairing"
@@ -468,7 +460,6 @@ impl LinkLocalScanner for SystemLinkLocalScanner {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
-            let _ = interface;
             Vec::new()
         }
     }
@@ -479,14 +470,14 @@ mod linux {
     use super::*;
     use std::process::Command;
 
-    pub fn peers(interface: &str) -> Vec<Ipv6Addr> {
+    pub fn candidates() -> Vec<(String, Ipv6Addr)> {
         let output = match Command::new("ip")
-            .args(["-6", "-o", "neigh", "show", "dev", interface])
+            .args(["-6", "-o", "neigh", "show"])
             .output()
         {
             Ok(o) => o,
             Err(e) => {
-                warn!(error = %e, "ip -6 neigh failed; falling back to empty peer list");
+                warn!(error = %e, "ip -6 neigh failed; falling back to empty candidate list");
                 return Vec::new();
             }
         };
@@ -501,17 +492,38 @@ mod linux {
         parse_ip_neigh(&String::from_utf8_lossy(&output.stdout))
     }
 
-    pub(super) fn parse_ip_neigh(stdout: &str) -> Vec<Ipv6Addr> {
-        // Lines look like:
-        //   fe80::02ab:cdff:fe12:3456 lladdr 00:11:22:33:44:55 router REACHABLE
-        // We just take the first whitespace token, parse as Ipv6Addr, keep only
-        // fe80::/10 entries.
-        stdout
-            .lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .filter_map(|tok| tok.parse::<Ipv6Addr>().ok())
-            .filter(|addr| addr.segments()[0] & 0xffc0 == 0xfe80)
-            .collect()
+    pub(super) fn parse_ip_neigh(stdout: &str) -> Vec<(String, Ipv6Addr)> {
+        // `ip -6 -o neigh show` lines look like:
+        //   fe80::02ab:cdff:fe12:3456 dev usb0 lladdr 00:11:22:33:44:55 STALE
+        //   2001:db8::1 dev eth0 lladdr aa:bb:cc:dd:ee:ff REACHABLE
+        //
+        // We pull the first token as the address, look for `dev <name>` to
+        // get the interface, and keep only fe80::/10 entries.
+        let mut out = Vec::new();
+        for line in stdout.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(addr_tok) = parts.next() else {
+                continue;
+            };
+            let Ok(addr) = addr_tok.parse::<Ipv6Addr>() else {
+                continue;
+            };
+            if addr.segments()[0] & 0xffc0 != 0xfe80 {
+                continue;
+            }
+            // Walk remaining tokens to find `dev <iface>`.
+            let mut iface: Option<&str> = None;
+            while let Some(tok) = parts.next() {
+                if tok == "dev" {
+                    iface = parts.next();
+                    break;
+                }
+            }
+            if let Some(iface) = iface {
+                out.push((iface.to_string(), addr));
+            }
+        }
+        out
     }
 }
 
@@ -520,11 +532,11 @@ mod macos {
     use super::*;
     use std::process::Command;
 
-    pub fn peers(interface: &str) -> Vec<Ipv6Addr> {
+    pub fn candidates() -> Vec<(String, Ipv6Addr)> {
         let output = match Command::new("ndp").args(["-an"]).output() {
             Ok(o) => o,
             Err(e) => {
-                warn!(error = %e, "ndp -an failed; falling back to empty peer list");
+                warn!(error = %e, "ndp -an failed; falling back to empty candidate list");
                 return Vec::new();
             }
         };
@@ -536,16 +548,16 @@ mod macos {
             );
             return Vec::new();
         }
-        parse_ndp_an(&String::from_utf8_lossy(&output.stdout), interface)
+        parse_ndp_an(&String::from_utf8_lossy(&output.stdout))
     }
 
-    pub(super) fn parse_ndp_an(stdout: &str, interface: &str) -> Vec<Ipv6Addr> {
+    pub(super) fn parse_ndp_an(stdout: &str) -> Vec<(String, Ipv6Addr)> {
         // `ndp -an` output (header line + table):
         //   Neighbor                             Linklayer Address  Netif Expire    St Flgs Prbs
         //   fe80::02ab:cdff:fe12:3456%en7        0:11:22:33:44:55     en7 23h59m58s R  R
         //
-        // Lines starting with "Neighbor" are headers; skip. Anything with a
-        // `%` zone suffix and matching `Netif` is what we want.
+        // First token = neighbor (with %<iface> suffix); third token = Netif.
+        // Skip header / empty lines.
         let mut out = Vec::new();
         for line in stdout.lines() {
             let trimmed = line.trim_start();
@@ -556,22 +568,14 @@ mod macos {
             let Some(neighbor) = parts.next() else {
                 continue;
             };
-            // Take only fe80::xxx%<iface> entries that target our interface.
-            // The `Netif` column is the 3rd whitespace-separated field
-            // (after Linklayer Address — which may itself contain colons but
-            // not whitespace).
             let _lladdr = parts.next();
             let Some(netif) = parts.next() else {
                 continue;
             };
-            if netif != interface {
-                continue;
-            }
-            // Strip the `%iface` zone suffix before parsing.
             let bare = neighbor.split('%').next().unwrap_or(neighbor);
             if let Ok(addr) = bare.parse::<Ipv6Addr>() {
                 if addr.segments()[0] & 0xffc0 == 0xfe80 {
-                    out.push(addr);
+                    out.push((netif.to_string(), addr));
                 }
             }
         }
@@ -644,42 +648,51 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_parse_ip_neigh() {
+    fn linux_parse_ip_neigh_returns_iface_addr_pairs() {
         let stdout = "\
-fe80::02ab:cdff:fe12:3456 lladdr 02:ab:cd:12:34:56 router REACHABLE\n\
-fe80::1 lladdr aa:bb:cc:dd:ee:ff STALE\n\
-2001:db8::1 lladdr aa:bb:cc:dd:ee:00 REACHABLE\n";
-        let peers = linux::parse_ip_neigh(stdout);
-        assert_eq!(peers.len(), 2);
-        assert!(peers
+fe80::02ab:cdff:fe12:3456 dev usb0 lladdr 02:ab:cd:12:34:56 router REACHABLE\n\
+fe80::1 dev eth0 lladdr aa:bb:cc:dd:ee:ff STALE\n\
+2001:db8::1 dev eth0 lladdr aa:bb:cc:dd:ee:00 REACHABLE\n";
+        let pairs = linux::parse_ip_neigh(stdout);
+        assert_eq!(pairs.len(), 2);
+        assert!(pairs
             .iter()
-            .any(|p| p == &"fe80::02ab:cdff:fe12:3456".parse::<Ipv6Addr>().unwrap()));
-        assert!(peers.iter().any(|p| p == &"fe80::1".parse().unwrap()));
+            .any(|(i, a)| i == "usb0"
+                && a == &"fe80::02ab:cdff:fe12:3456".parse::<Ipv6Addr>().unwrap()));
+        assert!(pairs
+            .iter()
+            .any(|(i, a)| i == "eth0" && a == &"fe80::1".parse().unwrap()));
         // Non-link-local 2001:db8::1 is filtered out.
-        assert!(!peers.iter().any(|p| p == &"2001:db8::1".parse().unwrap()));
+        assert!(!pairs
+            .iter()
+            .any(|(_, a)| a == &"2001:db8::1".parse().unwrap()));
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_parse_ndp_an_targets_iface() {
+    fn macos_parse_ndp_an_returns_iface_addr_pairs() {
         let stdout = "\
 Neighbor                             Linklayer Address  Netif Expire    St Flgs Prbs\n\
 fe80::02ab:cdff:fe12:3456%en7        2:ab:cd:12:34:56     en7 23h59m58s R  R\n\
-fe80::aaaa%en0                       aa:aa:aa:aa:aa:aa    en0 permanent R  R\n";
-        let peers = macos::parse_ndp_an(stdout, "en7");
-        assert_eq!(
-            peers,
-            vec!["fe80::02ab:cdff:fe12:3456".parse::<Ipv6Addr>().unwrap()]
-        );
+fe80::aaaa%en0                       aa:aa:aa:aa:aa:aa    en0 permanent R  R\n\
+2a02:db8::1                          aa:bb:cc:dd:ee:ff    en0 23h59m58s R\n";
+        let pairs = macos::parse_ndp_an(stdout);
+        assert_eq!(pairs.len(), 2);
+        assert!(pairs
+            .iter()
+            .any(|(i, a)| i == "en7"
+                && a == &"fe80::02ab:cdff:fe12:3456".parse::<Ipv6Addr>().unwrap()));
+        assert!(pairs
+            .iter()
+            .any(|(i, a)| i == "en0" && a == &"fe80::aaaa".parse::<Ipv6Addr>().unwrap()));
+        // Global (non-fe80) addresses are filtered out.
+        assert!(!pairs
+            .iter()
+            .any(|(_, a)| a == &"2a02:db8::1".parse::<Ipv6Addr>().unwrap()));
     }
 
     #[tokio::test]
-    async fn discover_candidates_with_fake_scanner_runs_clean() {
-        // No interfaces have a link-local in this synthetic environment; the
-        // host enumerator returns whatever is real on the test machine. To
-        // keep the test hermetic we ALSO inject an empty static scanner —
-        // which means peers() returns nothing for every iface, so the
-        // probe loop is a no-op.
+    async fn discover_candidates_with_empty_scanner_returns_empty() {
         let scanner = StaticScanner(Vec::new());
         let d = Discovery::new(Box::new(scanner), DiscoveryConfig::default());
         let out = d.discover_candidates().await;
