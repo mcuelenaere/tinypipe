@@ -3,6 +3,16 @@ resolver = "2"
 members = [
     "crates/tinypipe-protocol",
     "crates/tinypipe-core",
+    "platforms/windows",
+]
+# Platform binaries aren't part of the default macOS dev build — they only
+# make sense on their own target. From macOS or Linux, `cargo build` /
+# `cargo test` runs over the default members only; to build a platform
+# binary use e.g. `cargo build -p tinypipe-windows --target
+# x86_64-pc-windows-msvc`.
+default-members = [
+    "crates/tinypipe-protocol",
+    "crates/tinypipe-core",
 ]
 
 [workspace.package]

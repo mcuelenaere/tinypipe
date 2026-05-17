@@ -1,0 +1,26 @@
+[package]
+name = "tinypipe-windows"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "tinypipe agent for Windows: Win32 tray + pair / settings dialogs."
+
+[[bin]]
+name = "tinypipe-windows"
+path = "src/main.rs"
+
+[dependencies]
+tinypipe-core = { path = "../../crates/tinypipe-core" }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+
+# `native-windows-gui` (nwg) handles the tray icon, menus, and dialog
+# widgets natively in Win32. Its underlying `winapi` deps are no-ops on
+# non-Windows targets, so this whole crate cleanly skips compilation when
+# `cargo build --workspace` runs on macOS / Linux (gated in src/main.rs).
+[target.'cfg(target_os = "windows")'.dependencies]
+native-windows-gui = "1.0"
+native-windows-derive = "1.0"
