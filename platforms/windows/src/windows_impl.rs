@@ -5,11 +5,13 @@
 //! and wires menu clicks to Agent methods or sub-windows.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use native_windows_derive::NwgUi;
 use native_windows_gui as nwg;
+use nwg::NativeUi;
 use tracing::{info, warn};
 
 use tinypipe_core::{Agent, AgentStateKind, AgentStateView};
@@ -22,8 +24,9 @@ pub fn run() -> Result<()> {
     let app = TinypipeApp::build_ui(app_data).map_err(|e| anyhow!("build_ui: {e:?}"))?;
 
     // Start the Rust agent. The Agent owns its own worker thread; we just
-    // poll its state from the UI thread's 500 ms timer.
-    *app.agent.borrow_mut() = Some(Agent::start());
+    // poll its state from the UI thread's 500 ms timer. Wrap in Rc so the
+    // pair / settings sub-windows can share a reference.
+    *app.agent.borrow_mut() = Some(Rc::new(Agent::start()));
     info!("agent started");
     app.refresh();
 
@@ -53,15 +56,10 @@ pub struct TinypipeApp {
     #[nwg_control(parent: window, popup: true)]
     tray_menu: nwg::Menu,
 
-    #[nwg_control(parent: tray_menu, text: "Status: …", disabled: true)]
-    status_item: nwg::MenuItem,
-
-    #[nwg_control(parent: tray_menu, text: "Device: —", disabled: true)]
-    device_item: nwg::MenuItem,
-
-    #[nwg_control(parent: tray_menu)]
-    sep1: nwg::MenuSeparator,
-
+    // The connection state + device serial live in the tray tooltip
+    // (hover the icon to see them) — nwg::MenuItem doesn't support
+    // runtime text changes, so a "Status: foo" menu row would freeze
+    // on whatever it was created with.
     #[nwg_control(parent: tray_menu, text: "Pair…")]
     #[nwg_events(OnMenuItemSelected: [TinypipeApp::open_pair])]
     pair_item: nwg::MenuItem,
@@ -88,7 +86,7 @@ pub struct TinypipeApp {
     refresh_timer: nwg::AnimationTimer,
 
     // ----- non-control state -----
-    agent: RefCell<Option<Agent>>,
+    agent: RefCell<Option<Rc<Agent>>>,
 }
 
 impl TinypipeApp {
@@ -103,14 +101,6 @@ impl TinypipeApp {
         let state = agent.state();
 
         self.tray.set_tip(&status_tip(&state));
-        self.status_item
-            .set_text(&format!("Status: {}", status_label(&state)));
-        if state.device_serial.is_empty() {
-            self.device_item.set_text("Device: —");
-        } else {
-            self.device_item
-                .set_text(&format!("Device: {}", state.device_serial));
-        }
 
         // Surface state-appropriate actions in the menu.
         self.pair_item
@@ -121,13 +111,13 @@ impl TinypipeApp {
 
     fn open_pair(&self) {
         if let Some(agent) = self.agent.borrow().as_ref() {
-            crate::pair_window::show(agent);
+            crate::pair_window::show(Rc::clone(agent));
         }
     }
 
     fn open_settings(&self) {
         if let Some(agent) = self.agent.borrow().as_ref() {
-            crate::settings_window::show(agent);
+            crate::settings_window::show(Rc::clone(agent));
         }
     }
 
