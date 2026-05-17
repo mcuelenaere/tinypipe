@@ -26,22 +26,25 @@ struct TinypipeApp: App {
         }
         .windowResizability(.contentSize)
 
-        Window("Settings", id: WindowID.settings) {
+        // Settings scene rather than a plain Window — gives the dedicated
+        // "Preferences" appearance (subtly tinted background so the .grouped
+        // form sections render as cards) and integrates with the standard
+        // openSettings() environment value.
+        Settings {
             SettingsWindow(agent: agent)
         }
-        .windowResizability(.contentSize)
     }
 }
 
 enum WindowID {
     static let pair = "pair"
-    static let settings = "settings"
 }
 
 /// Contents of the dropdown when the user clicks the menu-bar icon.
 struct MenuBarContent: View {
     let agent: AgentObservable
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         // Status header echoes the menu-bar icon so the user has a visual
@@ -63,7 +66,7 @@ struct MenuBarContent: View {
                 Label("Forget token", systemImage: "key.slash")
             }
         }
-        Button(action: openSettings) {
+        Button(action: showSettings) {
             Label("Settings…", systemImage: "gearshape")
         }
 
@@ -80,8 +83,11 @@ struct MenuBarContent: View {
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
-    private func openSettings() {
-        openWindow(id: WindowID.settings)
+    /// Wraps the SwiftUI `openSettings` environment action so we can also
+    /// force-activate the app — LSUIElement apps don't auto-focus on
+    /// scene open.
+    private func showSettings() {
+        openSettings()
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
 }
