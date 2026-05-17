@@ -5,6 +5,8 @@
 //! Step 3 of the build plan: full §5 logic on a single thread, still CLI-driven.
 //! Step 5+ moves the HID I/O onto a worker thread with channel forwarding.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
@@ -44,6 +46,11 @@ pub struct RuntimeConfig {
     pub handshake_step_timeout: Duration,
     /// HID `read_timeout` value used to poll for inbound frames + timers.
     pub read_poll: Duration,
+    /// Cooperative shutdown flag. Callers (typically the [`crate::agent`]
+    /// wrapper) flip this to `true` to tell the runtime to break out of any
+    /// blocking section and return [`RuntimeExitReason::Shutdown`] without
+    /// waiting for the natural disconnect path.
+    pub shutdown: Arc<AtomicBool>,
 }
 
 impl RuntimeConfig {
@@ -56,6 +63,7 @@ impl RuntimeConfig {
             reconnect_backoff: Duration::from_millis(500),
             handshake_step_timeout: Duration::from_secs(5),
             read_poll: Duration::from_millis(200),
+            shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -93,6 +101,9 @@ pub fn run_blocking(
 ) -> RuntimeExitReason {
     let emit = &mut |e: RuntimeEvent| on_event(e);
     loop {
+        if cfg.shutdown.load(Ordering::Relaxed) {
+            return RuntimeExitReason::Shutdown;
+        }
         emit(RuntimeEvent::StateChanged(ConnState::Connecting));
 
         let hid = match open_jetkvm() {
@@ -100,7 +111,7 @@ pub fn run_blocking(
             Err(e) => {
                 emit(RuntimeEvent::Warning(format!("HID open: {e}")));
                 emit(RuntimeEvent::StateChanged(ConnState::Disconnected));
-                if sleep_or_stop(cfg.reconnect_backoff, &outbound_rx) {
+                if sleep_or_stop(cfg.reconnect_backoff, &outbound_rx, &cfg.shutdown) {
                     return RuntimeExitReason::Shutdown;
                 }
                 continue;
@@ -121,7 +132,7 @@ pub fn run_blocking(
         }
         // Fall through: HID dropped here; outer loop reopens.
         emit(RuntimeEvent::StateChanged(ConnState::Disconnected));
-        if sleep_or_stop(cfg.reconnect_backoff, &outbound_rx) {
+        if sleep_or_stop(cfg.reconnect_backoff, &outbound_rx, &cfg.shutdown) {
             return RuntimeExitReason::Shutdown;
         }
     }
@@ -212,6 +223,11 @@ fn run_auth_loop(
     let mut reassembler = Reassembler::new();
 
     loop {
+        // Cooperative shutdown — bail immediately on signal.
+        if cfg.shutdown.load(Ordering::Relaxed) {
+            return Ok(AuthExit::Shutdown);
+        }
+
         let now = Instant::now();
 
         // §12 liveness deadline.
@@ -395,13 +411,20 @@ fn handle_aead_message(
     Ok(())
 }
 
-/// Sleep up to `dur`, but return `true` early if `outbound_rx` is closed (caller
-/// requested shutdown).
-fn sleep_or_stop(dur: Duration, outbound_rx: &Receiver<ClipboardWrite>) -> bool {
+/// Sleep up to `dur`, but return `true` early if `outbound_rx` is closed
+/// (caller dropped the sender) or if the shutdown flag is set.
+fn sleep_or_stop(
+    dur: Duration,
+    outbound_rx: &Receiver<ClipboardWrite>,
+    shutdown: &AtomicBool,
+) -> bool {
+    if shutdown.load(Ordering::Relaxed) {
+        return true;
+    }
     match outbound_rx.recv_timeout(dur) {
         // Got a clipboard write while disconnected — drop it; we're not in AUTH.
-        Ok(_) => false,
-        Err(RecvTimeoutError::Timeout) => false,
+        Ok(_) => shutdown.load(Ordering::Relaxed),
+        Err(RecvTimeoutError::Timeout) => shutdown.load(Ordering::Relaxed),
         Err(RecvTimeoutError::Disconnected) => true,
     }
 }
@@ -413,8 +436,9 @@ mod tests {
     #[test]
     fn sleep_or_stop_returns_false_on_timeout() {
         let (_tx, rx) = crossbeam_channel::unbounded::<ClipboardWrite>();
+        let shutdown = AtomicBool::new(false);
         let start = Instant::now();
-        let stop = sleep_or_stop(Duration::from_millis(50), &rx);
+        let stop = sleep_or_stop(Duration::from_millis(50), &rx, &shutdown);
         assert!(!stop);
         assert!(start.elapsed() >= Duration::from_millis(40));
     }
@@ -423,8 +447,22 @@ mod tests {
     fn sleep_or_stop_returns_true_when_sender_dropped() {
         let (tx, rx) = crossbeam_channel::unbounded::<ClipboardWrite>();
         drop(tx);
-        let stop = sleep_or_stop(Duration::from_secs(60), &rx);
+        let shutdown = AtomicBool::new(false);
+        let stop = sleep_or_stop(Duration::from_secs(60), &rx, &shutdown);
         assert!(stop, "dropping sender should signal shutdown");
+    }
+
+    #[test]
+    fn sleep_or_stop_returns_true_when_shutdown_flag_set() {
+        let (_tx, rx) = crossbeam_channel::unbounded::<ClipboardWrite>();
+        let shutdown = AtomicBool::new(true);
+        let start = Instant::now();
+        let stop = sleep_or_stop(Duration::from_secs(60), &rx, &shutdown);
+        assert!(stop, "shutdown flag should cause immediate return");
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "shutdown flag should bypass the sleep, not wait it out"
+        );
     }
 
     #[test]
@@ -432,7 +470,8 @@ mod tests {
         let (tx, rx) = crossbeam_channel::unbounded::<ClipboardWrite>();
         let cw = ClipboardWrite { formats: vec![] };
         tx.send(cw).unwrap();
-        let stop = sleep_or_stop(Duration::from_secs(60), &rx);
+        let shutdown = AtomicBool::new(false);
+        let stop = sleep_or_stop(Duration::from_secs(60), &rx, &shutdown);
         assert!(!stop);
         assert!(rx.is_empty(), "the sent message should have been drained");
     }

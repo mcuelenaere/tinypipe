@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+pub mod agent;
 pub mod autostart;
 pub mod clipboard;
 pub mod config;
@@ -19,6 +20,10 @@ pub mod runtime;
 pub mod secrets;
 pub mod session;
 
+#[cfg(feature = "swift")]
+mod swift_bridge;
+
+pub use agent::{Agent, AgentError, AgentStateKind, AgentStateView};
 pub use clipboard::{ClipboardBridge, ClipboardError, WatcherHandle};
 pub use config::{Config, ConfigError};
 pub use hid::{

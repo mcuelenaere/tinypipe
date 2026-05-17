@@ -7,6 +7,19 @@ license.workspace = true
 repository.workspace = true
 description = "tinypipe agent core: HID I/O, session state machine, clipboard, secrets."
 
+[lib]
+# `lib` (rlib) for Rust consumers (examples, the windows + linux platform
+# binaries); `staticlib` for the macOS Swift app that links us via an
+# xcframework (built by platforms/macos/scripts/build-xcframework.sh).
+crate-type = ["lib", "staticlib"]
+
+[features]
+default = []
+# Generate Swift bindings via swift-bridge. Enable when building the staticlib
+# we ship inside the macOS xcframework. Disabled by default so the regular
+# `cargo build --workspace` stays light.
+swift = ["dep:swift-bridge"]
+
 [dependencies]
 tinypipe-protocol = { path = "../tinypipe-protocol" }
 hidapi = "2.6"
@@ -20,6 +33,10 @@ directories = "5"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 data-encoding = "2"
+swift-bridge = { version = "0.1", optional = true }
+
+[build-dependencies]
+swift-bridge-build = "0.1"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
