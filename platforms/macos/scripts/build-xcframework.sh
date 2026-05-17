@@ -50,6 +50,11 @@ case "$PROFILE" in
     debug)   BUILD_SUBDIR="debug" ;;
 esac
 
+# Pin the deployment target to match Package.swift's .macOS(.v14) so the
+# linker doesn't warn about "object file was built for newer 'macOS' version
+# than being linked". Bump in lockstep with the SPM platform line.
+export MACOSX_DEPLOYMENT_TARGET=14.0
+
 echo "==> Building tinypipe-core staticlib for aarch64-apple-darwin"
 cargo build "${CARGO_FLAGS[@]}" --target aarch64-apple-darwin
 
