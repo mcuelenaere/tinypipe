@@ -1,0 +1,27 @@
+[package]
+name = "tinypipe-linux"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "tinypipe agent for Linux: GTK4 tray + pair / settings dialogs."
+
+[[bin]]
+name = "tinypipe-linux"
+path = "src/main.rs"
+
+[dependencies]
+tinypipe-core = { path = "../../crates/tinypipe-core" }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+
+# GTK4 + tray-icon link against system libraries (gtk4, glib, libayatana-
+# appindicator3), so they only build on Linux hosts. Gated to keep the
+# workspace clean on macOS / Windows.
+[target.'cfg(target_os = "linux")'.dependencies]
+# gtk4-rs 0.11 tracks gtk-rs-core 0.22; bump both in lockstep when upgrading.
+gtk4 = "0.11"
+glib = "0.22"
+tray-icon = "0.24"
