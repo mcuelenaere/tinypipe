@@ -16,6 +16,7 @@ pub mod autostart;
 pub mod config;
 pub mod discovery;
 pub mod secrets;
+pub mod transport;
 
 #[cfg(feature = "swift")]
 mod swift_bridge;
