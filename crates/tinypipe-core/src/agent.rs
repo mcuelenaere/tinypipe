@@ -93,7 +93,18 @@ struct AgentInner {
 impl AgentInner {
     fn set_state(&self, mutate: impl FnOnce(&mut AgentStateView)) {
         let mut g = self.state.lock().unwrap();
+        let prev_kind = g.kind.clone();
         mutate(&mut g);
+        // Log on kind transitions so a user watching the terminal sees what
+        // the worker is doing even when no device is plugged in.
+        if prev_kind != g.kind {
+            info!(
+                from = ?prev_kind,
+                to = ?g.kind,
+                device_serial = %g.device_serial,
+                "agent state changed"
+            );
+        }
     }
 }
 
@@ -114,6 +125,8 @@ impl Agent {
     /// for tests against an [`crate::secrets::InMemoryStore`] or a custom
     /// per-flavor keychain service name.
     pub fn start_with_store(token_store: Box<dyn TokenStore + Send + Sync>) -> Self {
+        init_default_tracing();
+
         let inner = Arc::new(AgentInner {
             state: Mutex::new(AgentStateView::default()),
             token_store,
@@ -124,6 +137,7 @@ impl Agent {
             .name("tinypipe-agent".into())
             .spawn(move || worker_loop(inner_clone))
             .expect("spawn agent worker thread");
+        info!("agent started");
         Agent {
             inner,
             worker: Some(worker),
@@ -208,6 +222,20 @@ impl Drop for Agent {
         // Don't join here — Drop is implicit and the worker may be in
         // hidapi I/O. The thread will exit on its own.
     }
+}
+
+/// Idempotent: best-effort install a `tracing-subscriber` writing to stderr
+/// at `info` by default, overridable via `RUST_LOG`. We `try_init` so
+/// constructing multiple [`Agent`]s (or a binary that already configured
+/// its own subscriber) is harmless.
+fn init_default_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("tinypipe_core=info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 /// Worker loop: the only thread that touches HID, the clipboard, and the

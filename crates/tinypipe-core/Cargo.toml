@@ -26,6 +26,7 @@ hidapi = "2.6"
 clipboard-rs = "0.3"
 crossbeam-channel = "0.5"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "1"
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 auto-launch = "0.5"

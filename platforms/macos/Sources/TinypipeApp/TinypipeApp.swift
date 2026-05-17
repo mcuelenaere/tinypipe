@@ -11,6 +11,15 @@ import SwiftUI
 struct TinypipeApp: App {
     @State private var agent = AgentObservable()
 
+    init() {
+        // When run via `swift run` (no .app bundle / Info.plist), AppKit's
+        // default activation policy can leave MenuBarExtra without a status
+        // item slot. Forcing .accessory makes us a proper menu-bar-only app:
+        // status item visible, no Dock icon. The same call is also what
+        // LSUIElement=true in a bundled Info.plist would do.
+        NSApplication.shared.setActivationPolicy(.accessory)
+    }
+
     var body: some Scene {
         MenuBarExtra {
             MenuBarContent(agent: agent)
