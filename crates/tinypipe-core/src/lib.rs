@@ -17,7 +17,6 @@ pub mod agent;
 pub mod autostart;
 pub mod clip_v1;
 pub mod clipboard;
-pub mod config;
 pub mod discovery;
 pub mod secrets;
 pub mod transport;
@@ -28,7 +27,6 @@ pub use clipboard::{
     ClipboardBridge, ClipboardError, Representation, WatcherHandle, MIME_IMAGE_PNG, MIME_TEXT_HTML,
     MIME_TEXT_PLAIN, MIME_URI_LIST,
 };
-pub use config::{Config, ConfigError, DeviceCache};
 pub use discovery::{
     if_indextoname, scope_id_for, start_beacon_listener, BeaconPayload, Candidate, DiscoveryError,
     BEACON_MULTICAST, BEACON_PORT,

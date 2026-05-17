@@ -42,9 +42,8 @@ const CATEGORY: &str = "agent";
 pub fn install() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            EnvFilter::new("tinypipe_core=info,tinypipe_macos_ffi=info")
-        });
+        let filter = EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new("tinypipe_core=info,tinypipe_macos_ffi=info"));
         let _ = tracing_subscriber::registry()
             .with(filter)
             .with(OsLogger::new(SUBSYSTEM, CATEGORY))

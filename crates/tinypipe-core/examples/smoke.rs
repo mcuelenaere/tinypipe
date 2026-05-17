@@ -5,7 +5,7 @@
 //! cargo run -p tinypipe-core --example smoke -- \
 //!     --token AAAAA-BBBBB-CCCCC-DDDDD-...
 //!
-//! # Subsequent runs reuse the cached token + cached candidate.
+//! # Subsequent runs reuse the cached token from the keychain.
 //! cargo run -p tinypipe-core --example smoke
 //!
 //! # Skip discovery and point at one specific JetKVM:
@@ -42,8 +42,8 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use tinypipe_core::{
-    autostart, Agent, AgentStateKind, Candidate, Config, KeyringStore, MIME_IMAGE_PNG,
-    MIME_TEXT_HTML, MIME_TEXT_PLAIN,
+    autostart, Agent, AgentStateKind, Candidate, KeyringStore, MIME_IMAGE_PNG, MIME_TEXT_HTML,
+    MIME_TEXT_PLAIN,
 };
 
 #[derive(Parser, Debug)]
@@ -273,25 +273,17 @@ fn handle_autostart(cmd: AutostartCmd) -> Result<()> {
     match cmd {
         AutostartCmd::Enable => {
             autostart::enable().context("enable autostart")?;
-            let mut cfg = Config::load().unwrap_or_default();
-            cfg.autostart = true;
-            cfg.save().context("save config")?;
             println!("autostart enabled");
         }
         AutostartCmd::Disable => {
             autostart::disable().context("disable autostart")?;
-            let mut cfg = Config::load().unwrap_or_default();
-            cfg.autostart = false;
-            cfg.save().context("save config")?;
             println!("autostart disabled");
         }
         AutostartCmd::Status => {
             let enabled = autostart::is_enabled().context("read autostart state")?;
-            let cfg = Config::load().unwrap_or_default();
             println!(
-                "autostart: os={} config={}",
-                if enabled { "enabled" } else { "disabled" },
-                if cfg.autostart { "enabled" } else { "disabled" }
+                "autostart: {}",
+                if enabled { "enabled" } else { "disabled" }
             );
         }
     }

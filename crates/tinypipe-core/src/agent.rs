@@ -53,7 +53,6 @@ use tinypipe_protocol::{decode_token, TokenError, TOKEN_LEN};
 use crate::autostart;
 use crate::clip_v1::ClipDriver;
 use crate::clipboard::ClipboardBridge;
-use crate::config::{Config, ConfigError, DeviceCache};
 use crate::discovery::{self, Candidate};
 use crate::secrets::{
     KeyringStore, TokenStore, TokenStoreError, DEFAULT_SERVICE, PENDING_SERIAL_PLACEHOLDER,
@@ -64,8 +63,6 @@ use crate::transport::{self, Connection, TransportError};
 pub enum AgentError {
     #[error("keychain: {0}")]
     Keychain(#[from] TokenStoreError),
-    #[error("config: {0}")]
-    Config(#[from] ConfigError),
     #[error("autostart: {0}")]
     Autostart(#[from] crate::autostart::AutostartError),
     #[error("decode token: {0}")]
@@ -361,16 +358,16 @@ impl Agent {
             .map_err(|_| AgentError::SupervisorGone)?
     }
 
-    /// Toggle the platform autostart entry.
+    /// Toggle the platform autostart entry. The current value is recoverable
+    /// at any time via [`Agent::is_autostart_enabled`] — the OS keeps the
+    /// real state (Launch Agent plist on macOS, Run-key entry on Windows,
+    /// `.desktop` file on Linux), so we don't shadow it in a config file.
     pub fn set_autostart(&self, enabled: bool) -> Result<(), AgentError> {
         if enabled {
             autostart::enable()?;
         } else {
             autostart::disable()?;
         }
-        let mut cfg = Config::load().unwrap_or_default();
-        cfg.autostart = enabled;
-        cfg.save()?;
         Ok(())
     }
 
@@ -423,16 +420,6 @@ async fn supervisor_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<AgentCommand>,
     shutdown: Arc<AtomicBool>,
 ) {
-    // Try the persisted DeviceCache once at startup — common case is "I
-    // restarted the agent with the JetKVM still plugged in", where we
-    // shouldn't have to wait for the next beacon (~5 s steady-state) to
-    // reconnect. If the cached connect fails for any reason, we fall
-    // through to the beacon path for the rest of the agent's life.
-    let mut cached_left_to_try = Config::load()
-        .ok()
-        .and_then(|c| c.device_cache.clone())
-        .and_then(cached_to_candidate);
-
     loop {
         if shutdown.load(Ordering::Relaxed) {
             return;
@@ -446,20 +433,17 @@ async fn supervisor_loop(
             handle_command_idle(cmd, &token_store, &hub);
         }
 
-        // 1. Obtain a candidate — cached fast path first, then beacons.
+        // 1. Wait for a beacon. The JetKVM bursts 3 packets within
+        //    ~250 ms of its listener coming up and then beacons every 5 s
+        //    steady-state, so a freshly-plugged JetKVM lands here fast.
         hub.update(|s| {
             if s.kind != AgentStateKind::Pairing {
                 s.kind = AgentStateKind::Absent;
             }
         });
-        let candidate = if let Some(c) = cached_left_to_try.take() {
-            debug!(device_id = %c.device_id, "using cached candidate (one-shot)");
-            c
-        } else {
-            match next_beacon(&mut beacon_rx, &mut cmd_rx, &token_store, &hub).await {
-                Some(c) => c,
-                None => return,
-            }
+        let candidate = match next_beacon(&mut beacon_rx, &mut cmd_rx, &token_store, &hub).await {
+            Some(c) => c,
+            None => return,
         };
 
         // 2. Promote pending-placeholder token if any, then look up the token
@@ -528,36 +512,13 @@ async fn supervisor_loop(
             }
         };
 
-        // 4. Persist the candidate to the cache so the next launch can skip
-        //    discovery. Resolve scope_id back to a name here — kernel
-        //    indexes aren't stable across reboots, so the persisted form
-        //    is the interface name.
-        if let Some(iface_name) = discovery::if_indextoname(candidate.scope_id) {
-            if let Ok(mut cfg) = Config::load() {
-                cfg.device_cache = Some(DeviceCache {
-                    device_id: candidate.device_id.clone(),
-                    interface: iface_name,
-                    link_local: candidate.peer.to_string(),
-                    tcp_port: candidate.tcp_port,
-                });
-                if let Err(e) = cfg.save() {
-                    warn!(error = %e, "failed to persist device_cache to config");
-                }
-            }
-        } else {
-            trace!(
-                scope_id = candidate.scope_id,
-                "candidate has no resolvable interface name; skipping cache write"
-            );
-        }
-
         hub.update(|s| {
             s.kind = AgentStateKind::Authenticated;
             s.device_serial = candidate.device_id.clone();
             s.last_message = None;
         });
 
-        // 5. Hand off to the session task. It returns when the connection
+        // 4. Hand off to the session task. It returns when the connection
         //    closes; we loop back to discover/connect.
         match run_session(conn, &mut cmd_rx, &token_store, &hub).await {
             SessionExit::Shutdown => return,
@@ -585,23 +546,6 @@ async fn supervisor_loop(
             }
         }
     }
-}
-
-/// Best-effort conversion from a persisted [`DeviceCache`] back into a
-/// [`Candidate`] we can attempt a connect against. Returns `None` if:
-/// - the stored `link_local` isn't a parseable IPv6 address; or
-/// - the stored `interface` name no longer resolves to a kernel scope id
-///   (the NIC has vanished — e.g. JetKVM plugged into a different USB
-///   port; we'll just wait for a beacon instead).
-fn cached_to_candidate(cache: DeviceCache) -> Option<Candidate> {
-    let ll = cache.link_local.parse::<std::net::Ipv6Addr>().ok()?;
-    let scope_id = discovery::scope_id_for(&cache.interface)?;
-    Some(Candidate {
-        scope_id,
-        peer: ll,
-        device_id: cache.device_id,
-        tcp_port: cache.tcp_port,
-    })
 }
 
 /// Block until either:
