@@ -4,15 +4,19 @@
 //  500 ms so SwiftUI views refresh without us having to wire a callback
 //  across the FFI boundary.
 //
+//  Lives in the `TinypipeCore` Swift Package — the hand-written Swift API
+//  layer that hides the raw `TinypipeFFI` (swift-bridge) types from app
+//  code. SwiftUI views `import TinypipeCore` and never see `AgentHandle`
+//  or the C-bridge symbols directly.
 
 import Combine
 import Foundation
-import TinypipeCore
+import TinypipeFFI
 
 /// Mirror of `tinypipe_core::agent::AgentStateKind`. The Rust side returns
 /// the kind as a lower-case string; we decode into this enum for type-safe
 /// SwiftUI rendering.
-enum AgentState: String, CaseIterable {
+public enum AgentState: String, CaseIterable, Sendable {
     case absent
     case pairing
     case connecting
@@ -23,16 +27,16 @@ enum AgentState: String, CaseIterable {
 
 @MainActor
 @Observable
-final class AgentObservable {
+public final class AgentObservable {
     @ObservationIgnored private let handle: AgentHandle = .init()
     @ObservationIgnored private var timer: Timer?
 
-    private(set) var stateKind: AgentState = .absent
-    private(set) var deviceSerial: String = ""
-    private(set) var lastMessage: String = ""
-    private(set) var autostartEnabled: Bool = false
+    public private(set) var stateKind: AgentState = .absent
+    public private(set) var deviceSerial: String = ""
+    public private(set) var lastMessage: String = ""
+    public private(set) var autostartEnabled: Bool = false
 
-    init() {
+    public init() {
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
@@ -47,7 +51,7 @@ final class AgentObservable {
 
     // MARK: - Computed labels
 
-    var statusLabel: String {
+    public var statusLabel: String {
         switch stateKind {
         case .absent: return "JetKVM not detected"
         case .pairing: return "Waiting for pairing"
@@ -58,7 +62,7 @@ final class AgentObservable {
         }
     }
 
-    var menuBarSystemImage: String {
+    public var menuBarSystemImage: String {
         switch stateKind {
         case .authenticated: return "doc.on.clipboard.fill"
         case .pairing: return "lock.shield"
@@ -72,7 +76,7 @@ final class AgentObservable {
 
     /// Poll the Rust side for current state. Triggered by the timer and after
     /// any mutation (`submitToken`, `forgetToken`, …).
-    func refresh() {
+    public func refresh() {
         let kind = handle.stateKind().toString()
         stateKind = AgentState(rawValue: kind) ?? .unknown
         deviceSerial = handle.deviceSerial().toString()
@@ -82,21 +86,21 @@ final class AgentObservable {
 
     /// Persist a base32 pairing token to the OS keychain. Returns `nil` on
     /// success or an error message on failure.
-    func submitToken(_ base32: String) -> String? {
+    public func submitToken(_ base32: String) -> String? {
         let err = handle.submitToken(base32).toString()
         refresh()
         return err.isEmpty ? nil : err
     }
 
     @discardableResult
-    func forgetToken() -> String? {
+    public func forgetToken() -> String? {
         let err = handle.forgetToken().toString()
         refresh()
         return err.isEmpty ? nil : err
     }
 
     @discardableResult
-    func setAutostart(_ enabled: Bool) -> String? {
+    public func setAutostart(_ enabled: Bool) -> String? {
         let err = handle.setAutostart(enabled).toString()
         refresh()
         return err.isEmpty ? nil : err

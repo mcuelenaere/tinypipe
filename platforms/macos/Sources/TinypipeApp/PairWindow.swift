@@ -8,6 +8,7 @@
 //
 
 import SwiftUI
+import TinypipeCore
 
 struct PairWindow: View {
     let agent: AgentObservable

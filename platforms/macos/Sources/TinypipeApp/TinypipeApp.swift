@@ -8,6 +8,7 @@
 //
 
 import SwiftUI
+import TinypipeCore
 
 @main
 struct TinypipeApp: App {

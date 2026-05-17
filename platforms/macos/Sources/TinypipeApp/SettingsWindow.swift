@@ -5,6 +5,7 @@
 //
 
 import SwiftUI
+import TinypipeCore
 
 struct SettingsWindow: View {
     let agent: AgentObservable

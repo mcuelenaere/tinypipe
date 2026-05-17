@@ -10,9 +10,12 @@ Cargo.lock.bak
 # build.rs on every cargo build of that crate.
 platforms/macos/ffi/generated/
 
-# Outputs of build-macos-package.sh.
+# Outputs of build-macos-package.sh — the TinypipeFFI Swift Package is
+# regenerated from the xcframework on every Rust build. TinypipeCore is
+# hand-written and committed (sources only — its .swiftpm/ cache is local).
 platforms/macos/build/
-platforms/macos/TinypipeCore/
+platforms/macos/TinypipeFFI/
+platforms/macos/TinypipeCore/.swiftpm/
 
 # macOS
 .DS_Store

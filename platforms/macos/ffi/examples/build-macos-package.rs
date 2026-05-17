@@ -1,7 +1,9 @@
 //! Packages the universal `libtinypipe_macos_ffi.a` (already lipo'd by the
 //! shell script) plus the swift-bridge generated wrappers into a
-//! self-contained `TinypipeCore` Swift Package at
-//! `platforms/macos/TinypipeCore/`.
+//! self-contained `TinypipeFFI` Swift Package at
+//! `platforms/macos/TinypipeFFI/`. The hand-written `TinypipeCore` Swift
+//! Package (committed at `platforms/macos/TinypipeCore/`) depends on it
+//! and exposes a clean Swift API to the TinypipeApp Xcode target.
 //!
 //! Usage (from the workspace root):
 //!
@@ -28,10 +30,12 @@ use std::process::ExitCode;
 
 use swift_bridge_build::{ApplePlatform, CreatePackageConfig};
 
-/// Name of the Swift Package emitted into `platforms/macos/`. The
-/// TinypipeApp Xcode project consumes it by this name; renaming requires
-/// updating `project.yml`'s `packages:` section too.
-const PACKAGE_NAME: &str = "TinypipeCore";
+/// Name of the auto-generated Swift Package emitted into
+/// `platforms/macos/`. The hand-written `TinypipeCore` Swift Package
+/// imports this one for the raw `AgentHandle` FFI; renaming requires
+/// updating `project.yml`'s `packages:` section and the
+/// `import TinypipeFFI` statements in TinypipeCore's sources too.
+const PACKAGE_NAME: &str = "TinypipeFFI";
 
 fn main() -> ExitCode {
     if let Err(e) = real_main() {

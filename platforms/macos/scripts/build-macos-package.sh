@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 #
-# Build the TinypipeCore Swift Package (self-contained xcframework + Swift
-# wrappers) consumed by platforms/macos/Package.swift.
+# Build the TinypipeFFI Swift Package — the auto-generated leaf consumed by
+# the hand-written TinypipeCore Swift Package, which in turn is what the
+# TinypipeApp Xcode target imports.
 #
 # Outputs:
 #   platforms/macos/build/universal/libtinypipe_macos_ffi.a   (lipo'd staticlib)
-#   platforms/macos/TinypipeCore/                              (Swift Package)
+#   platforms/macos/TinypipeFFI/                              (auto-gen pkg)
 #     ├── Package.swift
 #     ├── RustXcframework.xcframework/
-#     └── Sources/TinypipeCore/                                (generated Swift)
+#     └── Sources/TinypipeFFI/                                (generated Swift)
 #
 # Usage:
 #   ./platforms/macos/scripts/build-macos-package.sh         # release (default)
@@ -32,7 +33,7 @@ esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 BUILD_DIR="$REPO_ROOT/platforms/macos/build"
-PACKAGE_DIR="$REPO_ROOT/platforms/macos/TinypipeCore"
+PACKAGE_DIR="$REPO_ROOT/platforms/macos/TinypipeFFI"
 
 cd "$REPO_ROOT"
 
@@ -54,6 +55,12 @@ esac
 # about a too-new platform version.
 export MACOSX_DEPLOYMENT_TARGET=14.0
 
+# Wipe the swift-bridge codegen output before the per-arch cargo builds.
+# Leftover subdirs from a previously-different PACKAGE_NAME can otherwise
+# shadow the new one when `create_package` copies files into the Swift
+# Package. `cargo build` re-runs ffi/build.rs and repopulates generated/.
+rm -rf "$REPO_ROOT/platforms/macos/ffi/generated"
+
 echo "==> Building tinypipe-macos-ffi staticlib for aarch64-apple-darwin"
 cargo build "${CARGO_FLAGS[@]}" --target aarch64-apple-darwin
 
@@ -70,7 +77,7 @@ lipo -create \
     "target/x86_64-apple-darwin/$BUILD_SUBDIR/libtinypipe_macos_ffi.a" \
     -output "$UNIVERSAL_LIB"
 
-echo "==> Packaging TinypipeCore Swift Package via swift_bridge_build::create_package"
+echo "==> Packaging TinypipeFFI Swift Package via swift_bridge_build::create_package"
 EXAMPLE_FLAGS=(--package tinypipe-macos-ffi --example build-macos-package)
 case "$PROFILE" in release) EXAMPLE_FLAGS+=(--release) ;; esac
 cargo run "${EXAMPLE_FLAGS[@]}" -- "$UNIVERSAL_LIB"
