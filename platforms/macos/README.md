@@ -18,10 +18,20 @@ points at the bare Command Line Tools.
 #    self-contained TinypipeCore Swift Package.
 ./platforms/macos/scripts/build-macos-package.sh
 
-# 2. From this directory: build and run the SwiftUI app.
-cd platforms/macos
-swift run TinypipeApp
+# 2. From the repo root: build the SwiftUI app, wrap it in a minimal .app
+#    bundle (Info.plist with LSUIElement=true) so macOS Launch Services
+#    registers it as a menu-bar app, and launch foregrounded so stderr stays
+#    in the terminal.
+./platforms/macos/scripts/run-app.sh        # debug build (default)
+./platforms/macos/scripts/run-app.sh release
 ```
+
+Why not just `swift run TinypipeApp`? `swift run` produces a bare Mach-O
+binary, not an `.app` bundle. Without the surrounding bundle + Info.plist,
+NSStatusBar refuses to allocate a status item, so the menu-bar icon never
+shows. `run-app.sh` assembles the minimal bundle around the freshly-built
+binary at `.build/.../TinypipeApp.app` (gitignored) and launches the
+executable inside it.
 
 The menu-bar icon appears under the right side of the menu bar. Click it to
 see the connection state; choose **Pair…** to open the pair window.
@@ -47,7 +57,8 @@ platforms/macos/
 │       ├── PairWindow.swift            # focused TextField for the typed token
 │       └── SettingsWindow.swift        # autostart toggle + status pane
 └── scripts/
-    └── build-macos-package.sh          # cargo + lipo + create_package → TinypipeCore/
+    ├── build-macos-package.sh          # cargo + lipo + create_package → TinypipeCore/
+    └── run-app.sh                      # swift build + .app bundle + foregrounded launch
 ```
 
 ## Rebuilding after Rust changes
@@ -59,10 +70,9 @@ next `swift build`.
 
 ## Open follow-ups
 
-- LSUIElement-enabled `.app` bundle (`swift run` works for dev but produces a
-  Dock-icon-bearing process). The plan calls for a post-build script that
-  copies the executable into `TinypipeApp.app/Contents/MacOS/` with a proper
-  `Info.plist`.
+- Distributable `.app` (signed + notarized). The dev-time bundle that
+  `run-app.sh` builds is unsigned and lives under `.build/`; the packaging
+  step will copy/sign it into a distributable location.
 - Code-signing + notarization scripts (deferred to the packaging step).
 - macOS `SMAppService` integration (currently we use the `auto-launch`
   crate's AppleScript Login Items path; macOS 13+ surfaces login items
