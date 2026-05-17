@@ -58,8 +58,12 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 # Wipe the swift-bridge codegen output before the per-arch cargo builds.
 # Leftover subdirs from a previously-different PACKAGE_NAME can otherwise
 # shadow the new one when `create_package` copies files into the Swift
-# Package. `cargo build` re-runs ffi/build.rs and repopulates generated/.
+# Package. We also `touch` build.rs so cargo re-runs it even when its
+# real inputs haven't changed — cargo only tracks `cargo:rerun-if-changed`
+# files + OUT_DIR, not our out-of-tree `generated/` directory, so a stale
+# release cache would otherwise skip regenerating it.
 rm -rf "$REPO_ROOT/platforms/macos/ffi/generated"
+touch "$REPO_ROOT/platforms/macos/ffi/build.rs"
 
 echo "==> Building tinypipe-macos-ffi staticlib for aarch64-apple-darwin"
 cargo build "${CARGO_FLAGS[@]}" --target aarch64-apple-darwin

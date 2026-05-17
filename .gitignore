@@ -16,6 +16,8 @@ platforms/macos/ffi/generated/
 platforms/macos/build/
 platforms/macos/TinypipeFFI/
 platforms/macos/TinypipeCore/.swiftpm/
+# Output of build-app.sh — release-mode TinypipeApp.app for local install.
+platforms/macos/dist/
 
 # macOS
 .DS_Store

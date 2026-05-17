@@ -136,8 +136,39 @@ Persistent changes belong in `project.yml`.
 
 If you touch any file under `crates/tinypipe-core/`, re-run
 `./platforms/macos/scripts/build-macos-package.sh` to refresh the
-`TinypipeCore` Swift Package. Xcode picks up the new package contents on
+`TinypipeFFI` Swift Package. Xcode picks up the new package contents on
 the next build.
+
+## Producing a runnable .app
+
+```bash
+./platforms/macos/scripts/build-app.sh
+```
+
+Builds a universal (arm64 + x86_64) Release-mode `TinypipeApp.app` at
+`platforms/macos/dist/TinypipeApp.app`. Drag into `/Applications` to
+install, or `open dist/TinypipeApp.app` to launch in place.
+
+### `.app` vs `.xcarchive`
+
+Xcode's **Product → Archive** command produces a `.xcarchive` — a wrapper
+bundle containing the `.app` plus dSYMs and signing metadata, designed
+for the App Store / Developer-ID notarization flow. The `.app` itself
+lives at `Products/Applications/TinypipeApp.app` inside the archive.
+
+For "I just want a runnable `.app`," `build-app.sh` is the shortcut: a
+plain Release `xcodebuild build` without the archive wrapping. To
+extract a `.app` from an existing `.xcarchive` without the script:
+**Window → Organizer → select the archive → Distribute App → Copy App**.
+
+### Distribution caveats
+
+`project.yml` currently sets `CODE_SIGN_IDENTITY: "-"` (ad-hoc local
+signing). The `.app` runs on the same Mac fine, but Gatekeeper on a
+different Mac will block it with "developer cannot be verified". To
+distribute, swap the identity for a Developer ID Application certificate
+and run the resulting `.app` through `notarytool submit` + `stapler
+staple` — out of scope of this script.
 
 ## Open follow-ups
 
