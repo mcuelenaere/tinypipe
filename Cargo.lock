@@ -3159,8 +3159,6 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "swift-bridge",
- "swift-bridge-build",
  "thiserror 1.0.69",
  "tinypipe-protocol",
  "tokio",
@@ -3182,6 +3180,15 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+]
+
+[[package]]
+name = "tinypipe-macos-ffi"
+version = "0.1.0"
+dependencies = [
+ "swift-bridge",
+ "swift-bridge-build",
+ "tinypipe-core",
 ]
 
 [[package]]

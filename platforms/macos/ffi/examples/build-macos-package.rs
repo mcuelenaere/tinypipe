@@ -1,18 +1,20 @@
-//! Packages the universal `libtinypipe_core.a` (already lipo'd by the shell
-//! script) plus the swift-bridge generated wrappers into a self-contained
-//! `TinypipeCore` Swift Package at `platforms/macos/TinypipeCore/`.
+//! Packages the universal `libtinypipe_macos_ffi.a` (already lipo'd by the
+//! shell script) plus the swift-bridge generated wrappers into a
+//! self-contained `TinypipeCore` Swift Package at
+//! `platforms/macos/TinypipeCore/`.
 //!
 //! Usage (from the workspace root):
 //!
 //! ```bash
 //! cargo run --release \
-//!     -p tinypipe-core --features swift \
+//!     -p tinypipe-macos-ffi \
 //!     --example build-macos-package -- \
-//!     path/to/libtinypipe_core.a
+//!     path/to/libtinypipe_macos_ffi.a
 //! ```
 //!
-//! The build script `platforms/macos/scripts/build-macos-package.sh` wraps
-//! this with the cargo + lipo steps.
+//! The shell wrapper `platforms/macos/scripts/build-macos-package.sh` runs
+//! the cargo build for both Apple arches, lipo's them, then invokes this
+//! example with the resulting universal staticlib path.
 //!
 //! Requires the active `xcode-select` to point at a full Xcode install —
 //! `swift_bridge_build::create_package` shells out to `xcodebuild
@@ -26,6 +28,9 @@ use std::process::ExitCode;
 
 use swift_bridge_build::{ApplePlatform, CreatePackageConfig};
 
+/// Name of the Swift Package emitted into `platforms/macos/`. The
+/// TinypipeApp Xcode project consumes it by this name; renaming requires
+/// updating `project.yml`'s `packages:` section too.
 const PACKAGE_NAME: &str = "TinypipeCore";
 
 fn main() -> ExitCode {
@@ -39,30 +44,30 @@ fn main() -> ExitCode {
 fn real_main() -> Result<(), String> {
     let staticlib = env::args()
         .nth(1)
-        .ok_or("missing argument: path to universal libtinypipe_core.a")?;
+        .ok_or("missing argument: path to universal libtinypipe_macos_ffi.a")?;
     let staticlib = PathBuf::from(staticlib);
     if !staticlib.exists() {
         return Err(format!("staticlib not found: {}", staticlib.display()));
     }
 
-    // The example crate's CARGO_MANIFEST_DIR is `crates/tinypipe-core`; the
-    // workspace root is two levels up.
+    // CARGO_MANIFEST_DIR for this crate is `platforms/macos/ffi`; the
+    // Swift Package goes one directory up at `platforms/macos/TinypipeCore`.
     let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace = crate_dir
+    let macos_dir = crate_dir
         .parent()
-        .and_then(|p| p.parent())
-        .ok_or("could not resolve workspace root from CARGO_MANIFEST_DIR")?
+        .ok_or("could not resolve platforms/macos/ from CARGO_MANIFEST_DIR")?
         .to_path_buf();
 
     let bridge_dir = crate_dir.join("generated");
     if !bridge_dir.exists() {
         return Err(format!(
-            "bridge_dir not found: {}. Did you `cargo build --features swift` first?",
+            "bridge_dir not found: {}. Did `cargo build -p tinypipe-macos-ffi` \
+             run successfully first?",
             bridge_dir.display()
         ));
     }
 
-    let out_dir = workspace.join("platforms/macos").join(PACKAGE_NAME);
+    let out_dir = macos_dir.join(PACKAGE_NAME);
     if out_dir.exists() {
         fs::remove_dir_all(&out_dir)
             .map_err(|e| format!("could not clear {}: {e}", out_dir.display()))?;

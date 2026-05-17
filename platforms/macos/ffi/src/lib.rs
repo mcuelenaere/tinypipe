@@ -1,20 +1,25 @@
-//! Swift FFI surface (gated by the `swift` feature).
+//! Swift FFI surface for the macOS app.
 //!
-//! Keep the bridge intentionally flat: opaque `Agent` (Swift never sees the
+//! Keeps the bridge intentionally flat: opaque `Agent` (Swift never sees the
 //! Rust struct's layout), and everything else is `String` / `bool` /
 //! result-via-string. Swift parses the simple things; no enum bridging.
 //!
-//! This module is only compiled when the `swift` Cargo feature is enabled
-//! (the default workspace build skips it), and the [`swift_bridge::bridge`]
-//! macro generates `extern "C"` stubs on the Rust side plus Swift sources on
-//! the build-script side. The corresponding Swift sources land under
-//! `crates/tinypipe-core/generated/` — see `build.rs`.
+//! The whole crate IS the swift-bridge — there's no feature gate because
+//! it's macOS-only and consumers opt in by listing this crate as a
+//! dependency. The [`swift_bridge::bridge`] macro generates `extern "C"`
+//! stubs on the Rust side; [`build.rs`] writes the matching Swift wrappers
+//! into `generated/` so [`examples/build-macos-package.rs`] can package
+//! them into the `TinypipeCore` Swift Package the Xcode project consumes.
+//!
+//! This crate isn't in the workspace's `default-members`, so a
+//! `cargo build --workspace` from a non-macOS host (or one without swiftc)
+//! skips it cleanly.
 
 // The macro-generated `extern "Rust"` block trips a handful of style lints
 // that we have no way to fix without monkey-patching the macro output.
 #![allow(clippy::unnecessary_cast)]
 
-use crate::agent::{Agent, AgentStateKind, AgentStateView};
+use tinypipe_core::{Agent, AgentStateKind, AgentStateView};
 
 /// Encode an [`AgentStateView`] as a plain string. Swift parses with a small
 /// switch — see `TinypipeApp/Sources/AgentObservable.swift` (added in a

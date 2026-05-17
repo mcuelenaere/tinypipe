@@ -1,0 +1,30 @@
+[package]
+name = "tinypipe-macos-ffi"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "swift-bridge FFI surface that lets the macOS TinypipeApp consume tinypipe-core."
+build = "build.rs"
+
+[lib]
+# `staticlib` for the xcframework the macOS Swift Package wraps; `rlib`
+# kept so this crate participates normally in `cargo check` / `clippy`.
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+tinypipe-core = { path = "../../../crates/tinypipe-core" }
+swift-bridge = "0.1"
+
+[build-dependencies]
+swift-bridge-build = "0.1"
+
+[dev-dependencies]
+# Also a build-dep above; listed here so the `build-macos-package`
+# example can use it. Cargo de-duplicates internally.
+swift-bridge-build = "0.1"
+
+[[example]]
+name = "build-macos-package"
+path = "examples/build-macos-package.rs"

@@ -4,11 +4,11 @@
 # wrappers) consumed by platforms/macos/Package.swift.
 #
 # Outputs:
-#   platforms/macos/build/universal/libtinypipe_core.a   (lipo'd staticlib)
-#   platforms/macos/TinypipeCore/                        (Swift Package)
+#   platforms/macos/build/universal/libtinypipe_macos_ffi.a   (lipo'd staticlib)
+#   platforms/macos/TinypipeCore/                              (Swift Package)
 #     ├── Package.swift
 #     ├── RustXcframework.xcframework/
-#     └── Sources/TinypipeCore/                          (generated Swift)
+#     └── Sources/TinypipeCore/                                (generated Swift)
 #
 # Usage:
 #   ./platforms/macos/scripts/build-macos-package.sh         # release (default)
@@ -43,7 +43,7 @@ for target in aarch64-apple-darwin x86_64-apple-darwin; do
     fi
 done
 
-CARGO_FLAGS=(--package tinypipe-core --features swift)
+CARGO_FLAGS=(--package tinypipe-macos-ffi)
 case "$PROFILE" in
     release) CARGO_FLAGS+=(--release); BUILD_SUBDIR="release" ;;
     debug)   BUILD_SUBDIR="debug" ;;
@@ -54,24 +54,24 @@ esac
 # about a too-new platform version.
 export MACOSX_DEPLOYMENT_TARGET=14.0
 
-echo "==> Building tinypipe-core staticlib for aarch64-apple-darwin"
+echo "==> Building tinypipe-macos-ffi staticlib for aarch64-apple-darwin"
 cargo build "${CARGO_FLAGS[@]}" --target aarch64-apple-darwin
 
-echo "==> Building tinypipe-core staticlib for x86_64-apple-darwin"
+echo "==> Building tinypipe-macos-ffi staticlib for x86_64-apple-darwin"
 cargo build "${CARGO_FLAGS[@]}" --target x86_64-apple-darwin
 
 rm -rf "$BUILD_DIR" "$PACKAGE_DIR"
 mkdir -p "$BUILD_DIR/universal"
 
 echo "==> Producing universal staticlib via lipo"
-UNIVERSAL_LIB="$BUILD_DIR/universal/libtinypipe_core.a"
+UNIVERSAL_LIB="$BUILD_DIR/universal/libtinypipe_macos_ffi.a"
 lipo -create \
-    "target/aarch64-apple-darwin/$BUILD_SUBDIR/libtinypipe_core.a" \
-    "target/x86_64-apple-darwin/$BUILD_SUBDIR/libtinypipe_core.a" \
+    "target/aarch64-apple-darwin/$BUILD_SUBDIR/libtinypipe_macos_ffi.a" \
+    "target/x86_64-apple-darwin/$BUILD_SUBDIR/libtinypipe_macos_ffi.a" \
     -output "$UNIVERSAL_LIB"
 
 echo "==> Packaging TinypipeCore Swift Package via swift_bridge_build::create_package"
-EXAMPLE_FLAGS=(--package tinypipe-core --features swift --example build-macos-package)
+EXAMPLE_FLAGS=(--package tinypipe-macos-ffi --example build-macos-package)
 case "$PROFILE" in release) EXAMPLE_FLAGS+=(--release) ;; esac
 cargo run "${EXAMPLE_FLAGS[@]}" -- "$UNIVERSAL_LIB"
 
@@ -80,4 +80,6 @@ echo
 echo "Artifacts:"
 echo "  $PACKAGE_DIR"
 echo
-echo "Next: from platforms/macos/, run \`swift run TinypipeApp\`"
+echo "Next: open TinypipeApp.xcodeproj and hit Run, or:"
+echo "  xcodebuild -project TinypipeApp.xcodeproj -scheme TinypipeApp \\"
+echo "             -configuration Debug -derivedDataPath ./DerivedData"

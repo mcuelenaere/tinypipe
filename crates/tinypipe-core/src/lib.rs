@@ -20,9 +20,6 @@ pub mod discovery;
 pub mod secrets;
 pub mod transport;
 
-#[cfg(feature = "swift")]
-mod swift_bridge;
-
 pub use agent::{Agent, AgentError, AgentStateKind, AgentStateView};
 pub use clip_v1::{ClipDriver, ClipV1Error};
 pub use clipboard::{
