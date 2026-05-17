@@ -97,7 +97,7 @@ final class AgentObservable {
 
     @discardableResult
     func setAutostart(_ enabled: Bool) -> String? {
-        let err = handle.setAutostart(enabled: enabled).toString()
+        let err = handle.setAutostart(enabled).toString()
         refresh()
         return err.isEmpty ? nil : err
     }
