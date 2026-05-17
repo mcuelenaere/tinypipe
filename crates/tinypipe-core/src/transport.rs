@@ -33,6 +33,7 @@
 //!   `4001 token-rotated` / `4002 disabled` / `1011 going away` mapping.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use http::Request;
@@ -126,11 +127,17 @@ impl PeerCapabilities {
 /// an ordinary inbound envelope — the session loop hands it to
 /// `ClipDriver::handle_inbound` which stores the resulting
 /// [`PeerCapabilities`] internally.
+///
+/// The connection also tracks the wall-clock time of the most recent
+/// inbound frame of any kind (binary, text, ping, pong, close attempt)
+/// so callers can implement an idle-timeout. See
+/// [`Connection::idle_for`] and [`Connection::send_ping`].
 pub struct Connection<S = TlsStream<TcpStream>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     ws: WebSocketStream<S>,
+    last_recv: Instant,
 }
 
 impl<S> Connection<S>
@@ -146,11 +153,16 @@ where
 
     /// Read until the next [`Envelope`] (skipping text / ping / pong frames).
     /// Returns `Ok(None)` on a clean close.
+    ///
+    /// Updates [`last_recv`](Self::idle_for)'s clock on **every** inbound
+    /// frame — including ping / pong — so the idle-timeout heuristic
+    /// counts the relay's own pings as liveness signals.
     pub async fn next_envelope(&mut self) -> Result<Option<Envelope>, TransportError> {
         loop {
             let Some(msg) = self.ws.next().await else {
                 return Ok(None);
             };
+            self.last_recv = Instant::now();
             match msg? {
                 Message::Binary(bytes) => return Ok(Some(codec::decode_envelope(&bytes)?)),
                 Message::Close(frame) => {
@@ -162,13 +174,31 @@ where
                     debug!(?code, %reason, "peer closed WebSocket");
                     return Err(TransportError::Closed(code, reason));
                 }
-                // Tungstenite handles ping/pong itself; we just keep looping
-                // until we get a binary frame or a close.
-                Message::Text(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {
+                // Tungstenite handles ping → pong itself; we just record
+                // the liveness signal and keep looping until the next
+                // application-level frame.
+                Message::Ping(_) => trace!("received ping (auto-pong queued)"),
+                Message::Pong(_) => trace!("received pong"),
+                Message::Text(_) | Message::Frame(_) => {
                     trace!("dropping non-binary WS message");
                 }
             }
         }
+    }
+
+    /// How long since the last inbound frame of any kind. Used by the
+    /// session loop to detect dead-but-not-closed connections (USB
+    /// unplug, network failure, etc.).
+    pub fn idle_for(&self) -> Duration {
+        self.last_recv.elapsed()
+    }
+
+    /// Send an empty RFC 6455 §5.5.2 ping frame. The peer's pong reply
+    /// arrives later as `Message::Pong` via [`Self::next_envelope`] and
+    /// resets the idle clock.
+    pub async fn send_ping(&mut self) -> Result<(), TransportError> {
+        self.ws.send(Message::Ping(Bytes::new())).await?;
+        Ok(())
     }
 
     /// Initiate a graceful close on the WS.
@@ -240,7 +270,10 @@ pub async fn open(candidate: &Candidate, token: &[u8; 32]) -> Result<Connection,
     let our_bytes = codec::encode_envelope(&our_hello)?;
     ws.send(Message::Binary(Bytes::from(our_bytes))).await?;
 
-    Ok(Connection { ws })
+    Ok(Connection {
+        ws,
+        last_recv: Instant::now(),
+    })
 }
 
 fn map_http_status(status: u16) -> TransportError {
@@ -398,7 +431,10 @@ mod tests {
         let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
         let mut server = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
 
-        let mut conn = Connection { ws: client };
+        let mut conn = Connection {
+            ws: client,
+            last_recv: Instant::now(),
+        };
 
         // Server pushes a ClipboardRequestV1; assert next_envelope decodes it.
         let req = codec::envelope_with(envelope::Message::Request(

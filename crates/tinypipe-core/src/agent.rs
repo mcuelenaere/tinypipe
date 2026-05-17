@@ -751,6 +751,17 @@ async fn run_session(
         }
     };
 
+    // Liveness: send an outbound ping every PING_INTERVAL and break the
+    // session if we haven't received ANY inbound frame (binary, ping,
+    // pong, …) in IDLE_TIMEOUT. The relay also pings us every 30 s (per
+    // spec); those updates count toward our liveness clock too, so we
+    // only reconnect when both directions stop talking.
+    const PING_INTERVAL: Duration = Duration::from_secs(20);
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+    let mut ping = tokio::time::interval(PING_INTERVAL);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping.tick().await; // consume the immediate first tick
+
     let exit = loop {
         tokio::select! {
             // 1. Inbound WS frame.
@@ -810,6 +821,24 @@ async fn run_session(
                     AgentCommand::Shutdown => break SessionExit::Shutdown,
                     _ => handle_command_idle(cmd, token_store, hub),
                 }
+            }
+
+            // 4. Ping + idle check tick.
+            _ = ping.tick() => {
+                let idle = conn.idle_for();
+                if idle > IDLE_TIMEOUT {
+                    warn!(
+                        idle_secs = idle.as_secs(),
+                        idle_timeout_secs = IDLE_TIMEOUT.as_secs(),
+                        "no inbound frames within idle timeout; reconnecting"
+                    );
+                    break SessionExit::Reconnect;
+                }
+                if let Err(e) = conn.send_ping().await {
+                    warn!(error = %e, "ping send failed; reconnecting");
+                    break SessionExit::Reconnect;
+                }
+                trace!(idle_secs = idle.as_secs(), "sent ping");
             }
         }
     };
