@@ -13,6 +13,8 @@
 
 pub mod agent;
 pub mod autostart;
+pub mod clip_v1;
+pub mod clipboard;
 pub mod config;
 pub mod discovery;
 pub mod secrets;
@@ -22,6 +24,11 @@ pub mod transport;
 mod swift_bridge;
 
 pub use agent::{Agent, AgentError, AgentStateKind, AgentStateView};
+pub use clip_v1::{ClipDriver, ClipV1Error};
+pub use clipboard::{
+    ClipboardBridge, ClipboardError, Representation, WatcherHandle, MIME_IMAGE_PNG, MIME_TEXT_HTML,
+    MIME_TEXT_PLAIN, MIME_URI_LIST,
+};
 pub use config::{Config, ConfigError, DeviceCache};
 pub use discovery::{
     Candidate, Discovery, DiscoveryConfig, DiscoveryError, JetKvmInfo, LinkLocalScanner,

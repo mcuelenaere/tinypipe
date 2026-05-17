@@ -25,6 +25,7 @@ tinypipe-protocol = { path = "../tinypipe-protocol" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "1"
+clipboard-rs = "0.3"
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 auto-launch = "0.5"
 directories = "5"
