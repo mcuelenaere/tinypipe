@@ -433,9 +433,8 @@ async fn supervisor_loop(
             handle_command_idle(cmd, &token_store, &hub);
         }
 
-        // 1. Wait for a beacon. The JetKVM bursts 3 packets within
-        //    ~250 ms of its listener coming up and then beacons every 5 s
-        //    steady-state, so a freshly-plugged JetKVM lands here fast.
+        // 1. Wait for a beacon. The JetKVM beacons every 5 s, so a
+        //    freshly-plugged JetKVM lands here within one beacon period.
         hub.update(|s| {
             if s.kind != AgentStateKind::Pairing {
                 s.kind = AgentStateKind::Absent;

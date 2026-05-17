@@ -25,8 +25,8 @@
 //! show` + ping6-prime + /info-probe" stack — that whole codepath is
 //! gone. The beacon model is cross-platform (works on macOS / Linux /
 //! Windows on any modern kernel) and reactive instead of polling-based:
-//! a fresh JetKVM is discovered within ~250 ms of the listener coming up,
-//! not a 5 s polling interval.
+//! we sleep on `recv_from` until the JetKVM's next beacon (≤5 s) rather
+//! than burning a poll loop.
 //!
 //! ## Layout
 //!
@@ -139,10 +139,9 @@ pub fn start_beacon_listener() -> mpsc::Receiver<Candidate> {
 
 /// How often to re-enumerate interfaces and join `ff02::1` on any
 /// freshly-arrived ones. Worst-case discovery latency for a freshly-
-/// plugged JetKVM is one tick interval plus the first beacon (JetKVM
-/// bursts 3 packets in the first ~250 ms after listener-up). 2 s
-/// strikes a reasonable balance: snappy hotplug pickup, negligible
-/// syscall overhead.
+/// plugged JetKVM is one tick interval (we miss the multicast join
+/// window) plus one beacon period (≤5 s). 2 s strikes a reasonable
+/// balance: snappy hotplug pickup, negligible syscall overhead.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 async fn run_beacon_listener(tx: mpsc::Sender<Candidate>) -> Result<(), DiscoveryError> {
