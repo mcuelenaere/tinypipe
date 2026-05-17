@@ -44,25 +44,35 @@ struct MenuBarContent: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Text(agent.statusLabel)
+        // Status header echoes the menu-bar icon so the user has a visual
+        // anchor — "yes, this menu came from tinypipe".
+        Label(agent.statusLabel, systemImage: agent.menuBarSystemImage)
         if !agent.deviceSerial.isEmpty {
-            Text("Device: \(agent.deviceSerial)")
+            Label("Device: \(agent.deviceSerial)", systemImage: "cable.connector")
         }
 
         Divider()
 
         if agent.stateKind == .pairing {
-            Button("Pair…") { openPair() }
+            Button(action: openPair) {
+                Label("Pair…", systemImage: "key.horizontal.fill")
+            }
         }
         if agent.stateKind == .authenticated {
-            Button("Forget token") { agent.forgetToken() }
+            Button(action: { agent.forgetToken() }) {
+                Label("Forget token", systemImage: "key.slash")
+            }
         }
-        Button("Settings…") { openSettings() }
+        Button(action: openSettings) {
+            Label("Settings…", systemImage: "gearshape")
+        }
 
         Divider()
 
-        Button("Quit") { NSApplication.shared.terminate(nil) }
-            .keyboardShortcut("q")
+        Button(action: { NSApplication.shared.terminate(nil) }) {
+            Label("Quit", systemImage: "power")
+        }
+        .keyboardShortcut("q")
     }
 
     private func openPair() {
