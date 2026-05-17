@@ -1,10 +1,12 @@
 //! Discover JetKVMs via the IPv6 link-local UDP beacon.
 //!
+//! See [`docs/AGENT_PROTOCOL.md`](../../../docs/AGENT_PROTOCOL.md)'s
+//! "Discovery" section for the authoritative spec.
+//!
 //! ## How discovery works now
 //!
-//! JetKVM (since the "iterative-wreath" plan landed) broadcasts a small
-//! JSON beacon to `[ff02::1]:7783` (IPv6 all-nodes link-local multicast)
-//! on `usb0` every few seconds:
+//! JetKVM broadcasts a small JSON beacon to `[ff02::1]:7783` (IPv6
+//! all-nodes link-local multicast) on `usb0` every few seconds:
 //!
 //! ```json
 //! {
@@ -58,9 +60,8 @@ pub const BEACON_MULTICAST: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1
 /// UDP port the JetKVM beacons us on. Static per the spec.
 pub const BEACON_PORT: u16 = 7783;
 
-/// The shape of one beacon's JSON payload, per
-/// `~/.claude/plans/check-the-other-worktrees-iterative-wreath.md`'s
-/// "Discovery — IPv6 link-local beacon" section.
+/// The shape of one beacon's JSON payload, per the "Discovery" section
+/// of [`docs/AGENT_PROTOCOL.md`](../../../docs/AGENT_PROTOCOL.md).
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 pub struct BeaconPayload {
     pub product: String,
