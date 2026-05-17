@@ -1,46 +1,75 @@
 //! Smoke test for the JetKVM clipboard relay.
 //!
-//! **Phase-0 stub.** The HID-era engine was deleted to clear the deck for the
-//! CDC-NCM migration; the new tokio-based supervisor + discovery + transport
-//! land in later phases. This example currently prints "not implemented yet"
-//! and exits so `cargo build --workspace` keeps passing while the migration
-//! is in progress.
-//!
-//! When the migration completes, the CLI flags below (`--token`,
-//! `--send-text`, `--autostart`, `--forget-token`) come back along with new
-//! relay-specific flags like `--target <fe80::…%usb0>`.
-//!
 //! ```text
-//! # First-time pair (token from JetKVM web UI → stored in keychain):
+//! # First-time pair (token from JetKVM web UI → stored in OS keychain):
 //! cargo run -p tinypipe-core --example smoke -- \
 //!     --token AAAAA-BBBBB-CCCCC-DDDDD-...
 //!
-//! # Subsequent runs reuse the cached token:
+//! # Subsequent runs reuse the cached token + cached candidate.
 //! cargo run -p tinypipe-core --example smoke
+//!
+//! # Skip discovery and point at one specific JetKVM:
+//! cargo run -p tinypipe-core --example smoke -- \
+//!     --target fe80::02ab:cdff:fe12:3456%en7
+//!
+//! # Drive a clipboard write through the agent (text, html, or PNG):
+//! cargo run -p tinypipe-core --example smoke -- --send-text "hello relay"
+//! cargo run -p tinypipe-core --example smoke -- --send-html "<b>x</b>"
+//! cargo run -p tinypipe-core --example smoke -- --send-image-png path/to/img.png
+//!
+//! # Manage autostart:
+//! cargo run -p tinypipe-core --example smoke -- --autostart enable
+//! cargo run -p tinypipe-core --example smoke -- --autostart status
+//! cargo run -p tinypipe-core --example smoke -- --autostart disable
+//!
+//! # Drop the cached token from the OS keychain and exit:
+//! cargo run -p tinypipe-core --example smoke -- --forget-token
 //! ```
+//!
+//! Set `RUST_LOG=tinypipe_core=debug,smoke=debug` for verbose tracing.
+//!
+//! TLS verification is intentionally disabled — USB is point-to-point and
+//! the pairing token authenticates the JetKVM.
 
+use std::net::Ipv6Addr;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-use tinypipe_core::{autostart, Config};
+use tinypipe_core::{
+    autostart, Agent, AgentStateKind, Config, KeyringStore, StaticScanner, SystemLinkLocalScanner,
+    MIME_IMAGE_PNG, MIME_TEXT_HTML, MIME_TEXT_PLAIN,
+};
 
 #[derive(Parser, Debug)]
-#[command(name = "smoke", about = "tinypipe relay smoke test (stub)")]
+#[command(name = "smoke", about = "tinypipe JetKVM relay smoke test")]
 struct Args {
     /// Base32 pairing token from the JetKVM web UI. Stored in the OS
-    /// keychain for future runs. (Not wired up to a live connection in the
-    /// Phase-0 stub — only the keychain write is exercised.)
+    /// keychain for future runs.
     #[arg(long)]
     token: Option<String>,
 
-    /// Placeholder — text injection comes back once the relay state machine
-    /// lands (Phase 6).
+    /// On first AUTHENTICATED, copy this text to the OS clipboard so the
+    /// agent offers it to the JetKVM.
     #[arg(long)]
     send_text: Option<String>,
+
+    /// On first AUTHENTICATED, copy this HTML fragment to the OS clipboard.
+    #[arg(long)]
+    send_html: Option<String>,
+
+    /// On first AUTHENTICATED, copy the PNG at this path to the OS clipboard.
+    #[arg(long)]
+    send_image_png: Option<PathBuf>,
+
+    /// Bypass discovery: connect directly to this `fe80::…%iface` address.
+    #[arg(long, value_parser = parse_target)]
+    target: Option<(String, Ipv6Addr)>,
 
     /// Configure autostart-on-login instead of running the agent.
     #[arg(long, value_enum)]
@@ -49,6 +78,10 @@ struct Args {
     /// Drop the cached token from the OS keychain and exit.
     #[arg(long)]
     forget_token: bool,
+
+    /// Max seconds to wait for AUTHENTICATED before exiting (0 = forever).
+    #[arg(long, default_value_t = 30)]
+    timeout_secs: u64,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -56,6 +89,16 @@ enum AutostartCmd {
     Enable,
     Disable,
     Status,
+}
+
+fn parse_target(s: &str) -> Result<(String, Ipv6Addr), String> {
+    let (addr, iface) = s
+        .split_once('%')
+        .ok_or_else(|| "expected fe80::xxx%iface".to_string())?;
+    let addr = addr
+        .parse::<Ipv6Addr>()
+        .map_err(|e| format!("bad IPv6: {e}"))?;
+    Ok((iface.to_string(), addr))
 }
 
 fn main() -> ExitCode {
@@ -74,34 +117,119 @@ fn real_main() -> Result<()> {
         return handle_autostart(cmd);
     }
 
-    let agent = tinypipe_core::Agent::start();
+    // Build the agent with either a discovery-based scanner (default) or a
+    // static scanner pointing at the `--target` address.
+    let store = Box::new(KeyringStore::new());
+    let scanner: Box<dyn tinypipe_core::LinkLocalScanner> = match &args.target {
+        Some((iface, addr)) => {
+            info!(iface = %iface, %addr, "using --target; skipping discovery");
+            Box::new(StaticScanner(vec![(iface.clone(), *addr)]))
+        }
+        None => Box::new(SystemLinkLocalScanner),
+    };
 
+    let agent = Agent::start_with(store, scanner);
+
+    // --forget-token: act and exit.
     if args.forget_token {
-        agent.forget_token().context("forget token from keychain")?;
-        info!("token cleared from keychain");
+        agent.forget_token().context("forget token")?;
+        info!("token cleared");
         return Ok(());
     }
 
+    // --token: persist and let the supervisor pick it up.
     if let Some(s) = &args.token {
-        agent.submit_token(s).context("submit token to keychain")?;
+        agent.submit_token(s).context("submit token")?;
         info!("token persisted to keychain");
     }
 
-    if args.send_text.is_some() {
-        eprintln!(
-            "warning: --send-text is currently a no-op; the CDC-NCM relay state machine\n\
-             has not landed yet (Phase 6 of the migration plan)."
-        );
+    // Wait for AUTHENTICATED (or timeout) so the --send-* flags fire after
+    // the WS is fully up.
+    let deadline = if args.timeout_secs == 0 {
+        None
+    } else {
+        Some(std::time::Instant::now() + Duration::from_secs(args.timeout_secs))
+    };
+    info!(
+        "waiting for AUTHENTICATED (timeout={}s)…",
+        args.timeout_secs
+    );
+    loop {
+        let s = agent.state();
+        info!(?s.kind, device = %s.device_serial, msg = ?s.last_message, "agent state");
+        if s.kind == AgentStateKind::Authenticated {
+            break;
+        }
+        if let Some(d) = deadline {
+            if std::time::Instant::now() >= d {
+                bail!(
+                    "timed out waiting for AUTHENTICATED (state was {:?})",
+                    s.kind
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    info!("AUTHENTICATED — proceeding with --send-* if any");
+
+    // The send-* flags drive the OS clipboard; the agent's watcher then
+    // builds a ClipboardOfferV1 and sends it. We do NOT make API calls into
+    // tinypipe-core for this — by design, the relay sees real OS-clipboard
+    // events end-to-end.
+    if let Some(text) = args.send_text.as_deref() {
+        write_clipboard(MIME_TEXT_PLAIN, text.as_bytes()).context("write text/plain")?;
+        info!(bytes = text.len(), "wrote text/plain to clipboard");
+    }
+    if let Some(html) = args.send_html.as_deref() {
+        write_clipboard(MIME_TEXT_HTML, html.as_bytes()).context("write text/html")?;
+        info!(bytes = html.len(), "wrote text/html to clipboard");
+    }
+    if let Some(path) = args.send_image_png.as_deref() {
+        let bytes = std::fs::read(path).context("read --send-image-png")?;
+        write_clipboard(MIME_IMAGE_PNG, &bytes).context("write image/png")?;
+        info!(bytes = bytes.len(), path = ?path, "wrote image/png to clipboard");
     }
 
-    let state = agent.state();
-    info!(?state, "agent state");
-    eprintln!(
-        "tinypipe smoke: Agent::start() ran (kind={:?}). Connection logic is\n\
-         being rewritten on top of the CDC-NCM TLS-WebSocket relay; rerun once\n\
-         Phases 2-6 of the migration plan land.",
-        state.kind
-    );
+    // Park the foreground thread; the agent supervisor runs on its tokio
+    // runtime. Ctrl-C ends the example; agent's Drop signals shutdown.
+    info!("agent running; press Ctrl-C to exit");
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+        info!(state = ?agent.state(), "still alive");
+    }
+}
+
+/// Write one representation to the OS clipboard via clipboard-rs (the same
+/// backing the production agent uses). Lives here as a small helper rather
+/// than going through the agent's API, so the smoke test exercises the full
+/// end-to-end path: write → watcher → ClipboardOfferV1 → relay → web UI.
+fn write_clipboard(mime: &str, bytes: &[u8]) -> Result<()> {
+    use clipboard_rs::{Clipboard, ClipboardContent, ClipboardContext};
+    let ctx = ClipboardContext::new().map_err(|e| anyhow::anyhow!("clipboard: {e}"))?;
+    let bare = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    match bare.as_str() {
+        "text/plain" => {
+            let s = std::str::from_utf8(bytes).context("text/plain not UTF-8")?;
+            ctx.set_text(s.to_string())
+                .map_err(|e| anyhow::anyhow!("set_text: {e}"))?;
+        }
+        "text/html" => {
+            let s = std::str::from_utf8(bytes).context("text/html not UTF-8")?;
+            ctx.set_html(s.to_string())
+                .map_err(|e| anyhow::anyhow!("set_html: {e}"))?;
+        }
+        "image/png" => {
+            ctx.set_buffer("image/png", bytes.to_vec())
+                .map_err(|e| anyhow::anyhow!("set_buffer image/png: {e}"))?;
+        }
+        other => bail!("smoke does not know how to write MIME {other:?}"),
+    }
+    let _ = ClipboardContent::Text(String::new()); // keep the import alive
     Ok(())
 }
 
