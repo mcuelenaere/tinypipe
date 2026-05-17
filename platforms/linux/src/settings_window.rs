@@ -35,7 +35,10 @@ pub fn show(app: &Application, agent: Rc<Agent>) {
     vbox.append(&section_header("Status"));
     vbox.append(&label_line(&format!("State: {}", state_label(&state))));
     if !state.device_serial.is_empty() {
-        vbox.append(&label_line(&format!("Device serial: {}", state.device_serial)));
+        vbox.append(&label_line(&format!(
+            "Device serial: {}",
+            state.device_serial
+        )));
     }
     if let Some(msg) = state.last_message.as_ref() {
         vbox.append(&label_line(&format!("Last message: {msg}")));

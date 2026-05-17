@@ -21,6 +21,11 @@ use tinypipe_protocol::TOKEN_LEN;
 /// build) so they don't share secrets.
 pub const DEFAULT_SERVICE: &str = "app.tinypipe.token";
 
+/// Account identifier used by the Phase-0 stub before discovery is wired up.
+/// Phase 5 (Agent rebuild) rewrites the keychain account to be the JetKVM
+/// device id surfaced by `/info`; this constant disappears at that point.
+pub const PENDING_SERIAL_PLACEHOLDER: &str = "pending";
+
 #[derive(Error, Debug)]
 pub enum TokenStoreError {
     #[error("keyring backend: {0}")]

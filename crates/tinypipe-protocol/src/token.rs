@@ -1,25 +1,37 @@
 //! Pairing token: 32 raw bytes, displayed as RFC 4648 base32 without padding
 //! (52 characters). Decoding is case-insensitive and tolerates hyphens.
+//!
+//! Mirrors the JetKVM Go reference at
+//! `internal/clipboard/token.go` (worktree `claude/affectionate-lederberg-d93701`).
 
 use data_encoding::BASE32_NOPAD;
+use thiserror::Error;
 
-use crate::nack::{Error, Result};
-
-/// Raw token length in bytes.
+/// Raw token length in bytes (256 bits of entropy).
 pub const TOKEN_LEN: usize = 32;
+
+#[derive(Error, Debug, Eq, PartialEq)]
+pub enum TokenError {
+    #[error("getrandom failed")]
+    Random,
+    #[error("base32 decode failed")]
+    BadEncoding,
+    #[error("decoded token is not {TOKEN_LEN} bytes (got {0})")]
+    BadLength(usize),
+}
 
 /// Generate a fresh 32-byte token using the platform RNG (`getrandom`).
 /// Returns the raw bytes and their RFC 4648 base32 (no-padding) string form.
-pub fn generate_token() -> Result<([u8; TOKEN_LEN], String)> {
+pub fn generate_token() -> Result<([u8; TOKEN_LEN], String), TokenError> {
     let mut raw = [0u8; TOKEN_LEN];
-    getrandom::getrandom(&mut raw).map_err(|_| Error::Token("getrandom failed"))?;
+    getrandom::getrandom(&mut raw).map_err(|_| TokenError::Random)?;
     let encoded = BASE32_NOPAD.encode(&raw);
     Ok((raw, encoded))
 }
 
 /// Decode a base32 token (with or without hyphens, any case) into its 32 raw
 /// bytes. Matches the Go reference: strip `-`, upper-case, decode.
-pub fn decode_token(encoded: &str) -> Result<[u8; TOKEN_LEN]> {
+pub fn decode_token(encoded: &str) -> Result<[u8; TOKEN_LEN], TokenError> {
     let cleaned: String = encoded
         .bytes()
         .filter(|b| *b != b'-')
@@ -28,16 +40,16 @@ pub fn decode_token(encoded: &str) -> Result<[u8; TOKEN_LEN]> {
         .collect();
     let bytes = BASE32_NOPAD
         .decode(cleaned.as_bytes())
-        .map_err(|_| Error::Token("base32 decode failed"))?;
+        .map_err(|_| TokenError::BadEncoding)?;
     if bytes.len() != TOKEN_LEN {
-        return Err(Error::Token("decoded token is not 32 bytes"));
+        return Err(TokenError::BadLength(bytes.len()));
     }
     let mut raw = [0u8; TOKEN_LEN];
     raw.copy_from_slice(&bytes);
     Ok(raw)
 }
 
-/// Group a base32 token into 5+5+5+5+... chunks joined by hyphens for
+/// Group a base32 token into 5-character chunks joined by hyphens for
 /// human-readable display. Idempotent — accepts already-formatted input.
 pub fn format_token_for_display(encoded: &str) -> String {
     let cleaned: String = encoded
@@ -54,7 +66,7 @@ pub fn format_token_for_display(encoded: &str) -> String {
         if i > 0 {
             out.push('-');
         }
-        // chunk is ASCII (base32 alphabet), safe to convert via from_utf8_unchecked-like.
+        // `chunk` is always ASCII base32 alphabet, so the conversion never fails.
         out.push_str(std::str::from_utf8(chunk).expect("base32 alphabet is ASCII"));
     }
     out
@@ -86,5 +98,17 @@ mod tests {
         let token = "AAAAABBBBBCCCCCDDDDD"; // 20 chars
         let formatted = format_token_for_display(token);
         assert_eq!(formatted, "AAAAA-BBBBB-CCCCC-DDDDD");
+    }
+
+    #[test]
+    fn decode_rejects_wrong_length() {
+        let err = decode_token("AAAA").unwrap_err();
+        assert!(matches!(err, TokenError::BadLength(_)));
+    }
+
+    #[test]
+    fn decode_rejects_non_base32() {
+        let err = decode_token("!!!!").unwrap_err();
+        assert_eq!(err, TokenError::BadEncoding);
     }
 }

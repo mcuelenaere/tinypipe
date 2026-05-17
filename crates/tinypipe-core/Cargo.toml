@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "tinypipe agent core: HID I/O, session state machine, clipboard, secrets."
+description = "tinypipe agent core: token storage, autostart, and the Agent supervisor (mid-migration to the CDC-NCM relay)."
 
 [lib]
 # `lib` (rlib) for Rust consumers (examples, the windows + linux platform
@@ -22,9 +22,6 @@ swift = ["dep:swift-bridge"]
 
 [dependencies]
 tinypipe-protocol = { path = "../tinypipe-protocol" }
-hidapi = "2.6"
-clipboard-rs = "0.3"
-crossbeam-channel = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "1"

@@ -27,7 +27,10 @@ pub fn show(app: &Application, agent: Rc<Agent>) {
     vbox.set_margin_start(20);
     vbox.set_margin_end(20);
 
-    let title = Label::builder().label("Pair with JetKVM").xalign(0.0).build();
+    let title = Label::builder()
+        .label("Pair with JetKVM")
+        .xalign(0.0)
+        .build();
     title.add_css_class("title-2");
     vbox.append(&title);
 
