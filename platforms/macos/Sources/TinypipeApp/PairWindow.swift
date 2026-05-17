@@ -7,6 +7,7 @@
 //  in the wrong place.
 //
 
+import AppKit
 import SwiftUI
 import TinypipeCore
 
@@ -70,6 +71,20 @@ struct PairWindow: View {
         .padding(24)
         .frame(width: 460)
         .onAppear { errorMessage = nil }
+        // Pin the underlying NSWindow above other apps and make it follow
+        // the user across Spaces — the pairing flow is the user's whole
+        // current focus, it shouldn't get buried.
+        .background(
+            WindowConfigurator { window in
+                window.level = .floating
+                window.collectionBehavior.insert(.canJoinAllSpaces)
+                window.collectionBehavior.insert(.fullScreenAuxiliary)
+                window.hidesOnDeactivate = false
+                // Keep the window's title bar visible but compact, and don't
+                // let macOS animate it into / out of fullscreen with another
+                // app — `.fullScreenAuxiliary` keeps it as an overlay.
+            }
+        )
     }
 
     /// Heuristic: "the JetKVM probably finished typing" — 52 base32 chars,
@@ -89,5 +104,36 @@ struct PairWindow: View {
         errorMessage = nil
         input = ""
         dismissWindow(id: WindowID.pair)
+    }
+}
+
+/// Embeds an invisible `NSView` in the SwiftUI view tree so we can grab
+/// the host `NSWindow` and apply AppKit-level configuration (window
+/// level, space collection behaviour) that SwiftUI's `Scene` modifiers
+/// don't expose. The closure may fire multiple times — once when the
+/// view is first inserted, again on layout updates — so it should be
+/// idempotent.
+private struct WindowConfigurator: NSViewRepresentable {
+    let configure: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        // `view.window` is `nil` synchronously during `makeNSView` because
+        // the view hasn't been added to the window's content view hierarchy
+        // yet. Defer one runloop tick.
+        DispatchQueue.main.async { [weak view] in
+            if let window = view?.window {
+                configure(window)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async { [weak nsView] in
+            if let window = nsView?.window {
+                configure(window)
+            }
+        }
     }
 }

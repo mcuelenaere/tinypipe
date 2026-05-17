@@ -80,8 +80,23 @@ struct MenuBarContent: View {
     }
 
     private func openPair() {
+        // `openWindow(id:)` instantiates the SwiftUI Window scene if it
+        // isn't open yet, but in `LSUIElement` apps it doesn't reliably
+        // bring an already-open-but-buried window to the front. We force
+        // both: activate the process, then locate the underlying NSWindow
+        // and key/order-front it ourselves. The DispatchQueue tick gives
+        // SwiftUI a runloop pass to materialise the NSWindow when this is
+        // the first invocation.
         openWindow(id: WindowID.pair)
-        NSApplication.shared.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async {
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            if let window = findWindow(titled: "Pair with JetKVM") {
+                window.level = .floating  // belt-and-suspenders alongside
+                                          // PairWindow's WindowConfigurator
+                window.makeKeyAndOrderFront(nil)
+                window.orderFrontRegardless()
+            }
+        }
     }
 
     /// Wraps the SwiftUI `openSettings` environment action so we can also
@@ -90,5 +105,13 @@ struct MenuBarContent: View {
     private func showSettings() {
         openSettings()
         NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    /// Find a top-level `NSWindow` by exact title. The pair window's title
+    /// is set in the `Window(_:id:)` initializer in `TinypipeApp.body`, so
+    /// matching by title is stable. (SwiftUI's `NSWindow.identifier`
+    /// derived from the scene id is undocumented and not relied on.)
+    private func findWindow(titled title: String) -> NSWindow? {
+        NSApplication.shared.windows.first { $0.title == title }
     }
 }
