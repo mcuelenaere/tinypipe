@@ -42,6 +42,24 @@ icon — `LSUIElement=true` in the auto-generated Info.plist). Click it to
 see the connection state; choose **Pair…** to enter the JetKVM pairing
 token.
 
+## How the agent talks to the JetKVM
+
+The JetKVM exposes itself to the host as **USB CDC-NCM** — a virtual
+Ethernet interface that macOS auto-configures with an IPv6 link-local
+address (`fe80::02xx:xxff:fexx:xxxx`). No IPv4, no DHCP, no mDNS. The
+relay listens on **TLS port 7782** at that address, only on the USB
+interface. On first connect macOS may pop a "Trust this network interface"
+prompt — accept it; the interface is point-to-point and has no upstream.
+
+The agent walks the host's network interfaces (`getifaddrs`), reads `ndp -an`
+to find IPv6 link-local neighbors, probes each one's `/info` to confirm
+it's a JetKVM, and finally connects to its `/agent` WebSocket with the
+paired token in `Authorization: Bearer …`. TLS verification is disabled
+because USB is point-to-point — the token is the authenticator.
+
+The HID interface from the v1 PoC is gone; no hidapi, no udev rule, no
+`Usage Page 0xFF54`.
+
 ## Layout
 
 ```

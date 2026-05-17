@@ -33,11 +33,18 @@ Right-click the tray icon to see the menu.
     the extension the agent runs but the icon is invisible.
   - KDE Plasma, Cinnamon, Xfce, Budgie, sway with `waybar`'s `tray`
     module, etc. all support AppIndicator natively.
-- **udev rule** for hidraw access to the JetKVM. The clipboard HID gadget
-  is identified by `Usage Page 0xFF54` / `Usage 0x4B56` (NOT by VID/PID,
-  which are user-mutable on JetKVM). Drop a rule under
-  `/etc/udev/rules.d/99-jetkvm-clipboard.rules` matching by HID descriptor;
-  worked example deferred to step 11 of the build plan.
+- **No udev rule needed**. The JetKVM now appears to the host as a
+  **USB CDC-NCM Ethernet device** — the kernel auto-configures it as
+  `usb0` (or `enpXsY` on systemd-named distros) with an IPv6 link-local
+  address (`fe80::02xx:xxff:fexx:xxxx`) via standard SLAAC. The agent
+  walks the host's interfaces, reads `/proc/net/arp` / `ip -6 neigh` for
+  IPv6 neighbors on each, probes `https://[<peer>%<iface>]:7782/info` to
+  identify a JetKVM, and connects to its `/agent` WebSocket with the
+  paired token in `Authorization: Bearer …`. TLS verification is disabled
+  because USB is point-to-point — the token is the authenticator.
+
+  The HID gadget from the v1 PoC (`Usage Page 0xFF54`) is gone, along
+  with any hidraw-related udev rules.
 
 ## Wayland clipboard support
 
