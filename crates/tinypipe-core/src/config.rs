@@ -50,12 +50,21 @@ pub struct Config {
 /// Cached JetKVM addressing, persisted across launches.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 pub struct DeviceCache {
-    /// `device_id` from `/info`. Stable across reboots; the cache key.
+    /// `device_id` from the discovery beacon. Stable across reboots;
+    /// the keychain account + cache key.
     pub device_id: String,
     /// Host-side interface (e.g. `"en7"`).
     pub interface: String,
     /// JetKVM's IPv6 link-local address.
     pub link_local: String,
+    /// TCP port the relay listens on (read from the beacon, almost always
+    /// `7782` per the spec but we never hard-code).
+    #[serde(default = "default_tcp_port")]
+    pub tcp_port: u16,
+}
+
+fn default_tcp_port() -> u16 {
+    7782
 }
 
 impl Config {
@@ -113,6 +122,7 @@ mod tests {
                 device_id: "abc123".to_string(),
                 interface: "en7".to_string(),
                 link_local: "fe80::02ab:cdff:fe12:3456".to_string(),
+                tcp_port: 7782,
             }),
         };
         let s = toml::to_string_pretty(&c).unwrap();

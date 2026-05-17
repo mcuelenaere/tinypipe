@@ -30,7 +30,6 @@ pub use clipboard::{
 };
 pub use config::{Config, ConfigError, DeviceCache};
 pub use discovery::{
-    Candidate, Discovery, DiscoveryConfig, DiscoveryError, JetKvmInfo, LinkLocalScanner,
-    StaticScanner, SystemLinkLocalScanner, RELAY_PORT,
+    start_beacon_listener, BeaconPayload, Candidate, DiscoveryError, BEACON_MULTICAST, BEACON_PORT,
 };
 pub use secrets::{KeyringStore, TokenStore, TokenStoreError};

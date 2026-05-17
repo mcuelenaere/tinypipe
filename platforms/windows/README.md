@@ -27,18 +27,18 @@ the firewall profile for Public blocks outbound to non-standard ports by
 default and would silently break discovery. The JetKVM relay itself is
 point-to-point and unreachable from outside the host.
 
-The agent walks the host's network interfaces (`GetAdaptersAddresses`),
-identifies the JetKVM's link-local from the neighbor table
-(`GetIpNetTable2`), probes each candidate's `/info`, and connects to its
-`/agent` WebSocket with the paired token in `Authorization: Bearer …`. TLS
-verification is disabled because USB is point-to-point — the token is the
-authenticator.
+The agent listens on UDP `[::]:7783`, joined to the IPv6 all-nodes
+multicast group `ff02::1` on every plausible interface, for the JetKVM's
+discovery beacon (a small JSON `{product, device_id, protocol_version,
+tcp_port}` blob multicast every few seconds). On the first valid beacon
+it connects to the advertised `tcp_port`'s `/agent` WebSocket with the
+paired token in `Authorization: Bearer …`. TLS verification is disabled
+because USB is point-to-point — the token is the authenticator.
 
-> Note: the Windows neighbor-table reader is a Phase-7 follow-up;
-> currently the Windows build relies on the cached `device_cache` from
-> `tinypipe.toml` (populated after a first successful pairing) and on the
-> `--target fe80::xxx%iface` smoke flag. First-time pairing without a
-> cache will land in a separate commit.
+> Note: the Windows side of `if_nametoindex` / `if_indextoname` (used to
+> resolve a beacon's `scope_id` into an interface name) is still a TODO —
+> it currently returns `None` on Windows. Single-NIC IPv6 setups still
+> work because the kernel can route scope-0 outbound connects.
 
 The HID interface from the v1 PoC is gone; no hidapi, no
 `Usage Page 0xFF54`.

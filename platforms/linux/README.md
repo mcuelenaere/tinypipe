@@ -37,14 +37,18 @@ Right-click the tray icon to see the menu.
   **USB CDC-NCM Ethernet device** — the kernel auto-configures it as
   `usb0` (or `enpXsY` on systemd-named distros) with an IPv6 link-local
   address (`fe80::02xx:xxff:fexx:xxxx`) via standard SLAAC. The agent
-  walks the host's interfaces, reads `/proc/net/arp` / `ip -6 neigh` for
-  IPv6 neighbors on each, probes `https://[<peer>%<iface>]:7782/info` to
-  identify a JetKVM, and connects to its `/agent` WebSocket with the
-  paired token in `Authorization: Bearer …`. TLS verification is disabled
-  because USB is point-to-point — the token is the authenticator.
+  listens on UDP `[::]:7783`, joined to `ff02::1` on every plausible
+  interface, for the JetKVM's discovery beacon (a small JSON
+  `{product, device_id, protocol_version, tcp_port}` blob multicast
+  every few seconds). On the first valid beacon the agent connects to
+  the advertised `tcp_port`'s `/agent` WebSocket with the paired token
+  in `Authorization: Bearer …`. TLS verification is disabled because
+  USB is point-to-point — the token is the authenticator.
 
-  The HID gadget from the v1 PoC (`Usage Page 0xFF54`) is gone, along
-  with any hidraw-related udev rules.
+  No `ip -6 neigh` shell-out, no `/info` probe — the beacon model is
+  cross-platform and reacts instantly (sub-second) to a freshly-plugged
+  JetKVM. The HID gadget from the v1 PoC (`Usage Page 0xFF54`) is gone,
+  along with any hidraw-related udev rules.
 
 ## Wayland clipboard support
 

@@ -33,10 +33,15 @@ rustls-pki-types = "1"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 http = "1"
-# libc::if_nametoindex — turns an interface name like "en7" into the scope
-# id we need for `connect()` to a link-local IPv6 address. Already in the
-# transitive dep graph via tokio/rustls; listing it here so the call site
-# can use it directly.
+# Cross-platform IPv6 multicast UDP setup for the discovery beacon
+# listener (joining ff02::1 per interface, enabling IPV6_V6ONLY etc.).
+# Wraps the per-OS setsockopt boilerplate.
+socket2 = "0.6"
+
+# libc::if_nametoindex + if_nameindex — interface index resolution and
+# enumeration. Used by the beacon listener (to enumerate which interfaces
+# to join the ff02::1 multicast group on) and by `scope_id_for` (turns an
+# interface name into the scope id for outbound TCP connects).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

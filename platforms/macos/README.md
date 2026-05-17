@@ -51,11 +51,19 @@ relay listens on **TLS port 7782** at that address, only on the USB
 interface. On first connect macOS may pop a "Trust this network interface"
 prompt — accept it; the interface is point-to-point and has no upstream.
 
-The agent walks the host's network interfaces (`getifaddrs`), reads `ndp -an`
-to find IPv6 link-local neighbors, probes each one's `/info` to confirm
-it's a JetKVM, and finally connects to its `/agent` WebSocket with the
-paired token in `Authorization: Bearer …`. TLS verification is disabled
+The agent listens on UDP `[::]:7783`, joined to the IPv6 all-nodes
+multicast group `ff02::1` on every plausible host interface. JetKVM
+broadcasts a tiny JSON beacon (`{product, device_id, protocol_version,
+tcp_port}`) every few seconds; the listener picks the first one up,
+extracts the source link-local + interface, and connects to the
+advertised `tcp_port` via TLS WebSocket on `/agent` with the paired
+token in `Authorization: Bearer …`. TLS verification is disabled
 because USB is point-to-point — the token is the authenticator.
+
+No `ndp -an` shell-out, no neighbor-cache priming, no `/info` probe —
+all of that has been replaced by the beacon listener, which is
+cross-platform and reacts instantly to a freshly-plugged JetKVM
+(sub-second instead of a 5 s discovery cycle).
 
 The HID interface from the v1 PoC is gone; no hidapi, no udev rule, no
 `Usage Page 0xFF54`.

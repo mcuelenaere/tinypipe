@@ -42,8 +42,8 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use tinypipe_core::{
-    autostart, Agent, AgentStateKind, Config, KeyringStore, StaticScanner, SystemLinkLocalScanner,
-    MIME_IMAGE_PNG, MIME_TEXT_HTML, MIME_TEXT_PLAIN,
+    autostart, Agent, AgentStateKind, Candidate, Config, KeyringStore, MIME_IMAGE_PNG,
+    MIME_TEXT_HTML, MIME_TEXT_PLAIN,
 };
 
 #[derive(Parser, Debug)]
@@ -67,9 +67,10 @@ struct Args {
     #[arg(long)]
     send_image_png: Option<PathBuf>,
 
-    /// Bypass discovery: connect directly to this `fe80::…%iface` address.
+    /// Bypass beacon discovery: connect directly to this
+    /// `fe80::…%iface[:port]` address. Port defaults to 7782 if omitted.
     #[arg(long, value_parser = parse_target)]
-    target: Option<(String, Ipv6Addr)>,
+    target: Option<(String, Ipv6Addr, u16)>,
 
     /// Configure autostart-on-login instead of running the agent.
     #[arg(long, value_enum)]
@@ -91,14 +92,25 @@ enum AutostartCmd {
     Status,
 }
 
-fn parse_target(s: &str) -> Result<(String, Ipv6Addr), String> {
-    let (addr, iface) = s
+/// Parse `fe80::xxx%iface[:port]` — port defaults to 7782 if omitted.
+fn parse_target(s: &str) -> Result<(String, Ipv6Addr, u16), String> {
+    // Optional ":port" suffix at the very end (after the iface name).
+    // Split on the last `:` only if what follows is all digits, so we
+    // don't trip on IPv6 colons.
+    let (without_port, port) = match s.rsplit_once(':') {
+        Some((head, tail)) if tail.bytes().all(|b| b.is_ascii_digit()) && !tail.is_empty() => {
+            let p: u16 = tail.parse().map_err(|e| format!("bad port: {e}"))?;
+            (head, p)
+        }
+        _ => (s, 7782),
+    };
+    let (addr, iface) = without_port
         .split_once('%')
-        .ok_or_else(|| "expected fe80::xxx%iface".to_string())?;
+        .ok_or_else(|| "expected fe80::xxx%iface[:port]".to_string())?;
     let addr = addr
         .parse::<Ipv6Addr>()
         .map_err(|e| format!("bad IPv6: {e}"))?;
-    Ok((iface.to_string(), addr))
+    Ok((iface.to_string(), addr, port))
 }
 
 fn main() -> ExitCode {
@@ -117,18 +129,40 @@ fn real_main() -> Result<()> {
         return handle_autostart(cmd);
     }
 
-    // Build the agent with either a discovery-based scanner (default) or a
-    // static scanner pointing at the `--target` address.
+    // Build the agent with either the real IPv6 beacon listener (default)
+    // or a pre-loaded one-shot beacon receiver pointing at `--target`.
     let store = Box::new(KeyringStore::new());
-    let scanner: Box<dyn tinypipe_core::LinkLocalScanner> = match &args.target {
-        Some((iface, addr)) => {
-            info!(iface = %iface, %addr, "using --target; skipping discovery");
-            Box::new(StaticScanner(vec![(iface.clone(), *addr)]))
+    let beacon_rx = match &args.target {
+        Some((iface, addr, port)) => {
+            info!(iface = %iface, %addr, port, "using --target; skipping beacon discovery");
+            // Pre-load the channel with one candidate, then keep re-sending
+            // every 5 s (matching the JetKVM beacon cadence) so the
+            // supervisor can reconnect after a session drops without us
+            // needing to relaunch the smoke binary.
+            let (tx, rx) = tokio::sync::mpsc::channel::<Candidate>(2);
+            let candidate = Candidate {
+                interface: iface.clone(),
+                peer: *addr,
+                // device_id of "target" — under --target we're a one-off
+                // test, not a paired install; the agent will use this as
+                // the keychain account.
+                device_id: "target".to_string(),
+                tcp_port: *port,
+            };
+            tx.try_send(candidate.clone())
+                .expect("initial static beacon send");
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                if tx.blocking_send(candidate.clone()).is_err() {
+                    return;
+                }
+            });
+            Some(rx)
         }
-        None => Box::new(SystemLinkLocalScanner),
+        None => None,
     };
 
-    let agent = Agent::start_with(store, scanner);
+    let agent = Agent::start_with(store, beacon_rx);
 
     // --forget-token: act and exit.
     if args.forget_token {

@@ -47,7 +47,7 @@ use tracing::{debug, trace, warn};
 use tinypipe_protocol::v1::{envelope, Compression, Feature, Hello};
 use tinypipe_protocol::{codec, v1::Envelope};
 
-use crate::discovery::{rustls_client_config_insecure, Candidate, DiscoveryError, RELAY_PORT};
+use crate::discovery::{rustls_client_config_insecure, Candidate, DiscoveryError};
 
 /// Default Hello round-trip timeout. The Go relay accepts a connection then
 /// has its first read deadline at ~5 s; we cap ourselves slightly under.
@@ -200,7 +200,7 @@ pub async fn open_with_hello_timeout(
     // 1. TCP connect with the zoned address. `scope_id` follows the discovery
     //    helper; we fall back to 0 if the lookup fails (single-NIC case).
     let scope_id = crate::discovery::scope_id_for(&candidate.interface).unwrap_or(0);
-    let sock_addr = std::net::SocketAddrV6::new(candidate.peer, RELAY_PORT, 0, scope_id);
+    let sock_addr = std::net::SocketAddrV6::new(candidate.peer, candidate.tcp_port, 0, scope_id);
     let tcp = TcpStream::connect(sock_addr).await?;
 
     // 2. TLS without verification.
@@ -211,7 +211,7 @@ pub async fn open_with_hello_timeout(
 
     // 3. Build the WS upgrade request. Tungstenite will fill in the
     //    Sec-WebSocket-Key / Version itself when we use a Request.
-    let host_header = format!("[{}]:{}", candidate.peer, RELAY_PORT);
+    let host_header = format!("[{}]:{}", candidate.peer, candidate.tcp_port);
     let auth = format!("Bearer {}", token_to_header(token));
     let req = Request::builder()
         .method("GET")

@@ -51,13 +51,10 @@ use tracing::{debug, info, warn};
 use tinypipe_protocol::{decode_token, TokenError, TOKEN_LEN};
 
 use crate::autostart;
-use crate::clip_v1::{ClipDriver, ClipV1Error};
-use crate::clipboard::{ClipboardBridge, ClipboardError};
+use crate::clip_v1::ClipDriver;
+use crate::clipboard::ClipboardBridge;
 use crate::config::{Config, ConfigError, DeviceCache};
-use crate::discovery::{
-    Candidate, Discovery, DiscoveryConfig, JetKvmInfo, LinkLocalScanner, SystemLinkLocalScanner,
-    RELAY_PORT,
-};
+use crate::discovery::{self, Candidate};
 use crate::secrets::{
     KeyringStore, TokenStore, TokenStoreError, DEFAULT_SERVICE, PENDING_SERIAL_PLACEHOLDER,
 };
@@ -73,8 +70,6 @@ pub enum AgentError {
     Autostart(#[from] crate::autostart::AutostartError),
     #[error("decode token: {0}")]
     DecodeToken(#[from] TokenError),
-    #[error("clipboard: {0}")]
-    Clipboard(#[from] ClipboardError),
     #[error("agent supervisor channel closed")]
     SupervisorGone,
 }
@@ -243,19 +238,21 @@ pub struct Agent {
 }
 
 impl Agent {
-    /// Start a new agent on a fresh tokio runtime + the OS keyring.
+    /// Start a new agent on a fresh tokio runtime + the OS keyring, using
+    /// the real IPv6 beacon listener for discovery.
     pub fn start() -> Self {
-        Self::start_with(
-            Box::new(KeyringStore::with_service(DEFAULT_SERVICE)),
-            Box::new(SystemLinkLocalScanner),
-        )
+        Self::start_with(Box::new(KeyringStore::with_service(DEFAULT_SERVICE)), None)
     }
 
-    /// Like [`Agent::start`] but with caller-provided token store + scanner.
-    /// Used by tests and the `--target` CLI flag (StaticScanner).
+    /// Like [`Agent::start`] but with caller-provided token store and
+    /// optional pre-built candidate receiver. Tests and the `smoke`
+    /// example's `--target` flag pass `Some(rx)` with one or more
+    /// pre-loaded [`Candidate`]s to skip the real UDP beacon listener;
+    /// `None` triggers the production
+    /// [`discovery::start_beacon_listener`] path.
     pub fn start_with(
         token_store: Box<dyn TokenStore + Send + Sync>,
-        scanner: Box<dyn LinkLocalScanner>,
+        beacon_rx: Option<mpsc::Receiver<Candidate>>,
     ) -> Self {
         init_default_tracing();
 
@@ -274,10 +271,14 @@ impl Agent {
         let token_for_supervisor = Arc::clone(&token_store);
         let shutdown_for_supervisor = Arc::clone(&shutdown_flag);
         runtime.spawn(async move {
+            // The beacon listener needs a tokio context (it spawns its own
+            // task), so create it inside the runtime if the caller didn't
+            // supply one.
+            let beacon_rx = beacon_rx.unwrap_or_else(discovery::start_beacon_listener);
             supervisor_loop(
                 hub_for_supervisor,
                 token_for_supervisor,
-                scanner,
+                beacon_rx,
                 cmd_rx,
                 shutdown_for_supervisor,
             )
@@ -410,17 +411,27 @@ fn init_default_tracing() {
 
 // ─── Supervisor ─────────────────────────────────────────────────────────────
 
-/// Top-level supervisor task: drives the Disconnected → Discovering →
-/// Connecting → Authenticated state machine, restarting from the top on any
-/// non-fatal failure.
+/// Top-level supervisor task: drives the Disconnected → Connecting →
+/// Authenticated state machine, restarting from the top on any non-fatal
+/// failure. Candidate sourcing is push-based: a cached candidate from a
+/// prior pairing is tried first (one shot), and after that the supervisor
+/// blocks on the beacon channel for fresh JetKVM announcements.
 async fn supervisor_loop(
     hub: Arc<StateHub>,
     token_store: Arc<dyn TokenStore + Send + Sync>,
-    scanner: Box<dyn LinkLocalScanner>,
+    mut beacon_rx: mpsc::Receiver<Candidate>,
     mut cmd_rx: mpsc::UnboundedReceiver<AgentCommand>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let discovery = Discovery::new(scanner, DiscoveryConfig::default());
+    // Try the persisted DeviceCache once at startup — common case is "I
+    // restarted the agent with the JetKVM still plugged in", where we
+    // shouldn't have to wait for the next beacon (~5 s steady-state) to
+    // reconnect. If the cached connect fails for any reason, we fall
+    // through to the beacon path for the rest of the agent's life.
+    let mut cached_left_to_try = Config::load()
+        .ok()
+        .and_then(|c| c.device_cache.clone())
+        .and_then(cached_to_candidate);
 
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -435,22 +446,20 @@ async fn supervisor_loop(
             handle_command_idle(cmd, &token_store, &hub);
         }
 
-        // 1. Discover.
+        // 1. Obtain a candidate — cached fast path first, then beacons.
         hub.update(|s| {
             if s.kind != AgentStateKind::Pairing {
                 s.kind = AgentStateKind::Absent;
             }
         });
-        let candidates = run_discovery(&discovery).await;
-        let Some(candidate) = candidates.into_iter().next() else {
-            // No JetKVM; back off.
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {},
-                Some(cmd) = cmd_rx.recv() => {
-                    handle_command_idle(cmd, &token_store, &hub);
-                },
-            };
-            continue;
+        let candidate = if let Some(c) = cached_left_to_try.take() {
+            debug!(device_id = %c.device_id, "using cached candidate (one-shot)");
+            c
+        } else {
+            match next_beacon(&mut beacon_rx, &mut cmd_rx, &token_store, &hub).await {
+                Some(c) => c,
+                None => return,
+            }
         };
 
         // 2. Promote pending-placeholder token if any, then look up the token
@@ -550,6 +559,7 @@ async fn supervisor_loop(
                 device_id: candidate.device_id.clone(),
                 interface: candidate.interface.clone(),
                 link_local: candidate.peer.to_string(),
+                tcp_port: candidate.tcp_port,
             });
             if let Err(e) = cfg.save() {
                 warn!(error = %e, "failed to persist device_cache to config");
@@ -592,25 +602,44 @@ async fn supervisor_loop(
     }
 }
 
-async fn run_discovery(discovery: &Discovery) -> Vec<Candidate> {
-    // First, try the cached candidate if any.
-    let cached = Config::load().ok().and_then(|c| c.device_cache.clone());
-    if let Some(cache) = cached {
-        if let Ok(ll) = cache.link_local.parse::<std::net::Ipv6Addr>() {
-            // Validate by /info-probing the cached address.
-            if let Ok(info) =
-                crate::discovery::probe_info(&cache.interface, ll, Duration::from_secs(2)).await
-            {
-                debug!(device_id = %info.device_id, "cached candidate responded");
-                return vec![Candidate {
-                    interface: cache.interface,
-                    peer: ll,
-                    device_id: info.device_id,
-                }];
+/// Best-effort conversion from a persisted [`DeviceCache`] back into a
+/// [`Candidate`] we can attempt a connect against. Returns `None` if the
+/// stored `link_local` isn't a parseable IPv6 address.
+fn cached_to_candidate(cache: DeviceCache) -> Option<Candidate> {
+    let ll = cache.link_local.parse::<std::net::Ipv6Addr>().ok()?;
+    Some(Candidate {
+        interface: cache.interface,
+        peer: ll,
+        device_id: cache.device_id,
+        tcp_port: cache.tcp_port,
+    })
+}
+
+/// Block until either:
+/// - a JetKVM beacon arrives → return the candidate;
+/// - a [`AgentCommand`] arrives → handle it idle-style and keep waiting;
+/// - the beacon channel closes → return `None` to signal supervisor shutdown.
+async fn next_beacon(
+    beacon_rx: &mut mpsc::Receiver<Candidate>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<AgentCommand>,
+    token_store: &Arc<dyn TokenStore + Send + Sync>,
+    hub: &Arc<StateHub>,
+) -> Option<Candidate> {
+    loop {
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                let cmd = cmd?;
+                if matches!(cmd, AgentCommand::Shutdown) {
+                    return None;
+                }
+                handle_command_idle(cmd, token_store, hub);
+            }
+            c = beacon_rx.recv() => {
+                return c;
             }
         }
     }
-    discovery.discover_candidates().await
 }
 
 async fn wait_for_token_or_timeout(
@@ -808,19 +837,6 @@ async fn drain_until_close(conn: &mut Connection) -> SessionExit {
             Ok(Some(_)) => {}
         }
     }
-}
-
-// Silence unused-import warnings for symbols that are only used by the
-// integration paths (we use them for clarity / future-proofing).
-#[allow(dead_code)]
-fn _refs() {
-    let _ = JetKvmInfo {
-        product: String::new(),
-        device_id: String::new(),
-        protocol_version: 1,
-    };
-    let _ = RELAY_PORT;
-    let _ = ClipV1Error::Protocol("");
 }
 
 #[cfg(test)]
