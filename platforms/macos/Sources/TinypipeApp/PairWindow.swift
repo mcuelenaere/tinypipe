@@ -10,7 +10,7 @@
 import SwiftUI
 
 struct PairWindow: View {
-    @Bindable var agent: AgentObservable
+    let agent: AgentObservable
     @Environment(\.dismissWindow) private var dismissWindow
 
     @State private var input: String = ""

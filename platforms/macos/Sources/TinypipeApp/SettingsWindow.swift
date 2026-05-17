@@ -7,7 +7,7 @@
 import SwiftUI
 
 struct SettingsWindow: View {
-    @Bindable var agent: AgentObservable
+    let agent: AgentObservable
 
     @State private var autostartLocal: Bool = false
     @State private var errorMessage: String? = nil

@@ -1,32 +1,23 @@
 //
 //  TinypipeApp.swift
-//  Top-level SwiftUI App: menu-bar-only (no Dock icon), opens the pair window
-//  on demand and the settings window from the menu.
+//
+//  Menu-bar-only SwiftUI app. The Info.plist that xcodegen generates from
+//  project.yml has LSUIElement=true, so AppKit registers us as an accessory
+//  app at launch (no Dock icon, status item allowed) — no runtime activation
+//  policy juggling needed.
 //
 
-import AppKit
 import SwiftUI
 
 @main
 struct TinypipeApp: App {
+    /// Owns the Rust-side AgentHandle and exposes its state via @Observable
+    /// for the rest of the SwiftUI tree.
     @State private var agent = AgentObservable()
 
-    init() {
-        // When run via `swift run` (no .app bundle / Info.plist), AppKit's
-        // default activation policy can leave MenuBarExtra without a status
-        // item slot. Forcing .accessory makes us a proper menu-bar-only app:
-        // status item visible, no Dock icon. The same call is also what
-        // LSUIElement=true in a bundled Info.plist would do.
-        NSApplication.shared.setActivationPolicy(.accessory)
-    }
-
     var body: some Scene {
-        MenuBarExtra {
+        MenuBarExtra("tinypipe", systemImage: agent.menuBarSystemImage) {
             MenuBarContent(agent: agent)
-        } label: {
-            // SwiftUI lets us pass a Label with both text and SF Symbol;
-            // showing only the icon keeps the menu bar tidy.
-            Image(systemName: agent.menuBarSystemImage)
         }
         .menuBarExtraStyle(.menu)
 
@@ -47,9 +38,9 @@ enum WindowID {
     static let settings = "settings"
 }
 
-/// Menu contents shown when the user clicks the menu-bar icon.
+/// Contents of the dropdown when the user clicks the menu-bar icon.
 struct MenuBarContent: View {
-    @Bindable var agent: AgentObservable
+    let agent: AgentObservable
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -61,28 +52,26 @@ struct MenuBarContent: View {
         Divider()
 
         if agent.stateKind == .pairing {
-            Button("Pair…") {
-                openWindow(id: WindowID.pair)
-                NSApp.activate(ignoringOtherApps: true)
-            }
+            Button("Pair…") { openPair() }
         }
-
         if agent.stateKind == .authenticated {
-            Button("Forget token") {
-                _ = agent.forgetToken()
-            }
+            Button("Forget token") { agent.forgetToken() }
         }
-
-        Button("Settings…") {
-            openWindow(id: WindowID.settings)
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        Button("Settings…") { openSettings() }
 
         Divider()
 
-        Button("Quit") {
-            NSApp.terminate(nil)
-        }
-        .keyboardShortcut("q")
+        Button("Quit") { NSApplication.shared.terminate(nil) }
+            .keyboardShortcut("q")
+    }
+
+    private func openPair() {
+        openWindow(id: WindowID.pair)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    private func openSettings() {
+        openWindow(id: WindowID.settings)
+        NSApplication.shared.activate(ignoringOtherApps: true)
     }
 }
