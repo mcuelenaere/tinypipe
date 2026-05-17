@@ -10,6 +10,7 @@ description = "tinypipe agent core: HID I/O, session state machine, clipboard, s
 [dependencies]
 tinypipe-protocol = { path = "../tinypipe-protocol" }
 hidapi = "2.6"
+clipboard-rs = "0.3"
 crossbeam-channel = "0.5"
 tracing = "0.1"
 thiserror = "1"

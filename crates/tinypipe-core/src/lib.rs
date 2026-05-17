@@ -11,10 +11,12 @@
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+pub mod clipboard;
 pub mod hid;
 pub mod runtime;
 pub mod session;
 
+pub use clipboard::{ClipboardBridge, ClipboardError, WatcherHandle};
 pub use hid::{open_jetkvm, HidConn, HidError, JETKVM_USAGE, JETKVM_USAGE_PAGE};
 pub use runtime::{run_blocking, ConnState, RuntimeConfig, RuntimeEvent};
 pub use session::{handshake, handshake_with_timeout, SessionError};
