@@ -20,7 +20,7 @@ pub mod session;
 pub mod token;
 
 pub use compression::Encoding;
-pub use fragment::{fragment, Reassembler};
+pub use fragment::{fragment, Reassembled, Reassembler};
 pub use frame::{Frame, Opcode, FRAME_MAX_PAYLOAD, FRAME_SIZE};
 pub use handshake::{
     compute_auth_hmac, verify_auth_hmac, HelloPayload, HELLO_MAGIC, HMAC_CONTEXT, HMAC_LEN,

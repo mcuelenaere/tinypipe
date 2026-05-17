@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/tinypipe-protocol",
+    "crates/tinypipe-core",
 ]
 
 [workspace.package]
