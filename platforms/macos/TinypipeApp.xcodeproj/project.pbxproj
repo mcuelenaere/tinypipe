@@ -1,0 +1,359 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		00FEDC5330461107ECB1576C /* SettingsWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63A4CF20040B45872729E6B7 /* SettingsWindow.swift */; };
+		1331E383BEAF551C498D49D7 /* AgentObservable.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9B50ED177DD8EF3D1931581 /* AgentObservable.swift */; };
+		BBA7BF7C887CB7EE1B68A718 /* TinypipeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4A61EA944022FD386A0D205 /* TinypipeApp.swift */; };
+		D5A2A5EE81141E60513D97FB /* PairWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE0154B69C834613D6C44F54 /* PairWindow.swift */; };
+		D8A4EC3C127101B85E9369C9 /* TinypipeCore in Frameworks */ = {isa = PBXBuildFile; productRef = 3275E01FF08B2F1A17AB45C2 /* TinypipeCore */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		4F0D1F40DB0DD06A830183D8 /* TinypipeCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = TinypipeCore; path = TinypipeCore; sourceTree = SOURCE_ROOT; };
+		5469162B249ADE990AE419DA /* TinypipeApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TinypipeApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		63A4CF20040B45872729E6B7 /* SettingsWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsWindow.swift; sourceTree = "<group>"; };
+		B9B50ED177DD8EF3D1931581 /* AgentObservable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentObservable.swift; sourceTree = "<group>"; };
+		E4A61EA944022FD386A0D205 /* TinypipeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TinypipeApp.swift; sourceTree = "<group>"; };
+		EE0154B69C834613D6C44F54 /* PairWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairWindow.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		ACB5356F35B934BF89C23B27 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D8A4EC3C127101B85E9369C9 /* TinypipeCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		1F887A2CA91E15C78B6C035F /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				4F0D1F40DB0DD06A830183D8 /* TinypipeCore */,
+			);
+			name = Packages;
+			sourceTree = "<group>";
+		};
+		6189007508A6DA110B0DA158 = {
+			isa = PBXGroup;
+			children = (
+				1F887A2CA91E15C78B6C035F /* Packages */,
+				B713918260D4D59467482541 /* Sources */,
+				77C5980E11C875E28B68CCDB /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		77C5980E11C875E28B68CCDB /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				5469162B249ADE990AE419DA /* TinypipeApp.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		8B0E3F2DE78BE1614E2620A4 /* TinypipeApp */ = {
+			isa = PBXGroup;
+			children = (
+				B9B50ED177DD8EF3D1931581 /* AgentObservable.swift */,
+				EE0154B69C834613D6C44F54 /* PairWindow.swift */,
+				63A4CF20040B45872729E6B7 /* SettingsWindow.swift */,
+				E4A61EA944022FD386A0D205 /* TinypipeApp.swift */,
+			);
+			path = TinypipeApp;
+			sourceTree = "<group>";
+		};
+		B713918260D4D59467482541 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				8B0E3F2DE78BE1614E2620A4 /* TinypipeApp */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		139FE0A1EDD8042F62767FC7 /* TinypipeApp */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FE1D20B9CCDDC9EDC739BD65 /* Build configuration list for PBXNativeTarget "TinypipeApp" */;
+			buildPhases = (
+				E44CC9184D52B2563B0F2AAE /* Sources */,
+				ACB5356F35B934BF89C23B27 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = TinypipeApp;
+			packageProductDependencies = (
+				3275E01FF08B2F1A17AB45C2 /* TinypipeCore */,
+			);
+			productName = TinypipeApp;
+			productReference = 5469162B249ADE990AE419DA /* TinypipeApp.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		EDC13D7B74323997646E85F3 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					139FE0A1EDD8042F62767FC7 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Manual;
+					};
+				};
+			};
+			buildConfigurationList = FFAE31F1A5626F17737D9409 /* Build configuration list for PBXProject "TinypipeApp" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 6189007508A6DA110B0DA158;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				A00DD4F4AD1C0D3FF7C89F32 /* XCLocalSwiftPackageReference "TinypipeCore" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 77C5980E11C875E28B68CCDB /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				139FE0A1EDD8042F62767FC7 /* TinypipeApp */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		E44CC9184D52B2563B0F2AAE /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1331E383BEAF551C498D49D7 /* AgentObservable.swift in Sources */,
+				D5A2A5EE81141E60513D97FB /* PairWindow.swift in Sources */,
+				00FEDC5330461107ECB1576C /* SettingsWindow.swift in Sources */,
+				BBA7BF7C887CB7EE1B68A718 /* TinypipeApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		2138180896518FD17C957D3E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = tinypipe;
+				INFOPLIST_KEY_LSUIElement = YES;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "tinypipe contributors";
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = app.tinypipe;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.9;
+			};
+			name = Debug;
+		};
+		73C3F38E23BBF12EADD88909 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				COMBINE_HIDPI_IMAGES = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		7C867E7DA52F81B31037C8B4 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = tinypipe;
+				INFOPLIST_KEY_LSUIElement = YES;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "tinypipe contributors";
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = app.tinypipe;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.9;
+			};
+			name = Release;
+		};
+		96CDFA4694BD323E857A5C81 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				COMBINE_HIDPI_IMAGES = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		FE1D20B9CCDDC9EDC739BD65 /* Build configuration list for PBXNativeTarget "TinypipeApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				96CDFA4694BD323E857A5C81 /* Debug */,
+				73C3F38E23BBF12EADD88909 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		FFAE31F1A5626F17737D9409 /* Build configuration list for PBXProject "TinypipeApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2138180896518FD17C957D3E /* Debug */,
+				7C867E7DA52F81B31037C8B4 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A00DD4F4AD1C0D3FF7C89F32 /* XCLocalSwiftPackageReference "TinypipeCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = TinypipeCore;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		3275E01FF08B2F1A17AB45C2 /* TinypipeCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = TinypipeCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = EDC13D7B74323997646E85F3 /* Project object */;
+}
