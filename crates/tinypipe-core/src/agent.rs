@@ -14,28 +14,33 @@
 //!                        └── retry ─────┴─── 401 / 403 / 503 ──────┘
 //! ```
 //!
-//! - **Discovering**: walk host interfaces, ask the `LinkLocalScanner` for
-//!   neighbors, probe each `/info`. If a `device_cache` is set in
-//!   [`Config`], try it first to skip enumeration.
-//! - **Connecting**: pick a candidate, look up its token in the keychain
-//!   (or fall back to the `pending` placeholder for a token the user typed
-//!   before the device was discovered). `transport::open` returns a Hello-
-//!   exchanged [`Connection`]; the supervisor spawns a session task and
-//!   transitions to Authenticated.
-//! - **Authenticated**: the session task owns a [`ClipDriver`] and runs
-//!   `tokio::select` over (next WS frame, next clipboard tick, supervisor
-//!   message). When the WS closes the supervisor unwinds and loops back to
-//!   Discovering.
+//! ## State propagation — push, not poll
+//!
+//! State updates flow through a [`StateHub`]: a `Mutex<AgentStateView>` +
+//! `Condvar` + monotonic version counter. Every supervisor mutation goes
+//! through [`StateHub::update`], which bumps the version and notifies
+//! waiters only when the view actually changed.
+//!
+//! Consumers have two reading modes:
+//!
+//! - **Snapshot** ([`Agent::state`]) — cheap lock-and-copy, same as before.
+//! - **Wait-for-change** ([`Agent::wait_for_state`]) — blocks the calling
+//!   thread until the version exceeds the caller's last-seen value, then
+//!   returns the new version. The macOS app's `AgentObservable` parks a
+//!   background `Task` here; SwiftUI gets event-driven updates with zero
+//!   polling. Windows / Linux UIs can do the same, or stick with snapshot
+//!   reads from a timer.
 //!
 //! ## Public surface
 //!
 //! The Swift / nwg / GTK4 platform UIs only consume [`Agent::state`] +
 //! the imperative methods ([`Agent::submit_token`], [`Agent::forget_token`],
-//! [`Agent::set_autostart`]). Their signatures match the Phase-0 stub
-//! exactly so the platform binaries don't change.
+//! [`Agent::set_autostart`]) — plus the new [`Agent::wait_for_state`] /
+//! [`Agent::state_version`] / [`Agent::wake_state_waiters`] trio for
+//! push-driven UIs.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -109,6 +114,105 @@ impl Default for AgentStateView {
     }
 }
 
+// ─── StateHub ──────────────────────────────────────────────────────────────
+//
+// A `Mutex<AgentStateView>` + `Condvar` + monotonic version counter. The
+// supervisor publishes via `update`; UIs can either snapshot via `view`
+// (cheap) or block on the next change via `wait_after` (push-style).
+//
+// Pure std — no tokio dep so the wait side can be called from any thread
+// (e.g. a Swift `Thread` parked here forever).
+
+struct StateHub {
+    inner: Mutex<HubState>,
+    cv: Condvar,
+}
+
+#[derive(Clone)]
+struct HubState {
+    /// Strictly monotonically increasing; bumped on every mutation that
+    /// changes `view`. Starts at 0 so the first `wait_after(0)` returns as
+    /// soon as anything is published.
+    version: u64,
+    view: AgentStateView,
+    /// Set on Agent::Drop and Agent::wake_state_waiters. Once true, all
+    /// future and currently-blocked `wait_after` calls return 0 → the
+    /// observer side treats it as a signal to exit.
+    closed: bool,
+}
+
+impl StateHub {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(HubState {
+                version: 0,
+                view: AgentStateView::default(),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    /// Apply a mutation in place. Bumps the version + notifies waiters only
+    /// if the resulting view differs from the prior one. Logs a single line
+    /// on `AgentStateKind` transitions to match the legacy behaviour.
+    fn update(&self, f: impl FnOnce(&mut AgentStateView)) {
+        let mut g = self.inner.lock().unwrap();
+        let prev = g.view.clone();
+        f(&mut g.view);
+        if g.view != prev {
+            g.version = g.version.saturating_add(1);
+            if g.view.kind != prev.kind {
+                info!(
+                    from = ?prev.kind,
+                    to = ?g.view.kind,
+                    device_serial = %g.view.device_serial,
+                    "agent state changed"
+                );
+            }
+            self.cv.notify_all();
+        }
+    }
+
+    /// Cheap snapshot of the current view.
+    fn view(&self) -> AgentStateView {
+        self.inner.lock().unwrap().view.clone()
+    }
+
+    /// Current monotonic version; bumped by each successful `update`.
+    fn version(&self) -> u64 {
+        self.inner.lock().unwrap().version
+    }
+
+    /// Block until `version > last` OR the hub is closed. Returns the new
+    /// version on success, or `0` once closed (a sentinel — the version
+    /// counter starts at `0` only before the first update, and no first
+    /// caller passes `0` and expects `0` back as "success").
+    fn wait_after(&self, last: u64) -> u64 {
+        let g = self.inner.lock().unwrap();
+        let g = self
+            .cv
+            .wait_while(g, |s| !s.closed && s.version <= last)
+            .unwrap();
+        if g.closed {
+            0
+        } else {
+            g.version
+        }
+    }
+
+    /// Wake all current waiters with the close sentinel. After this no
+    /// further `wait_after` call will block — they all see `closed = true`
+    /// and return `0`. Idempotent.
+    fn close(&self) {
+        let mut g = self.inner.lock().unwrap();
+        if !g.closed {
+            g.closed = true;
+            self.cv.notify_all();
+        }
+    }
+}
+
 /// Messages the public [`Agent`] sends to the supervisor task running on the
 /// tokio runtime.
 #[derive(Debug)]
@@ -124,9 +228,10 @@ enum AgentCommand {
 }
 
 struct AgentInner {
-    /// Public-facing view; mirrored from the supervisor-owned Mutex by a
-    /// dedicated thread (see [`Agent::start_with`]).
-    state: Mutex<AgentStateView>,
+    /// Single source of truth for the UI-facing state. Push-based: every
+    /// supervisor mutation bumps a version; consumers can `wait_for_state`
+    /// instead of polling.
+    hub: Arc<StateHub>,
     cmd_tx: mpsc::UnboundedSender<AgentCommand>,
     shutdown_flag: Arc<AtomicBool>,
     _runtime: Runtime,
@@ -155,7 +260,7 @@ impl Agent {
         init_default_tracing();
 
         let token_store: Arc<dyn TokenStore + Send + Sync> = Arc::from(token_store);
-        let state = Arc::new(Mutex::new(AgentStateView::default()));
+        let hub = StateHub::new();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<AgentCommand>();
         let shutdown_flag = Arc::new(AtomicBool::new(false));
 
@@ -165,12 +270,12 @@ impl Agent {
             .build()
             .expect("build tokio runtime");
 
-        let state_for_supervisor = Arc::clone(&state);
+        let hub_for_supervisor = Arc::clone(&hub);
         let token_for_supervisor = Arc::clone(&token_store);
         let shutdown_for_supervisor = Arc::clone(&shutdown_flag);
         runtime.spawn(async move {
             supervisor_loop(
-                state_for_supervisor,
+                hub_for_supervisor,
                 token_for_supervisor,
                 scanner,
                 cmd_rx,
@@ -180,44 +285,11 @@ impl Agent {
         });
 
         let inner = Arc::new(AgentInner {
-            state: Mutex::new(AgentStateView::default()),
+            hub,
             cmd_tx,
             shutdown_flag,
             _runtime: runtime,
         });
-
-        // The supervisor maintains its own Mutex<AgentStateView>, but the
-        // public `state()` reads from `inner.state`. Mirror updates by giving
-        // them the same Arc-wrapped Mutex via an alias under a single owner.
-        // Simplest way: we just hand the same Arc<Mutex<…>> we passed to
-        // supervisor_loop *into* the inner state slot. Replace the freshly
-        // constructed slot with a clone of the supervisor's.
-        {
-            let mut g = inner.state.lock().unwrap();
-            *g = state.lock().unwrap().clone();
-        }
-        let inner_alias = inner.clone();
-        // Spawn a tiny mirror task that polls the supervisor-owned Mutex and
-        // copies it into `inner.state` on change. (Avoids re-architecting the
-        // shared-state aliasing; the supervisor still mutates `state` and the
-        // public reader sees a stale-by-one-tick copy.)
-        std::thread::Builder::new()
-            .name("tinypipe-state-mirror".into())
-            .spawn(move || {
-                let mut last = AgentStateView::default();
-                loop {
-                    if inner_alias.shutdown_flag.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let cur = state.lock().unwrap().clone();
-                    if cur != last {
-                        *inner_alias.state.lock().unwrap() = cur.clone();
-                        last = cur;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            })
-            .expect("spawn state-mirror thread");
 
         info!("agent started");
         Agent { inner }
@@ -225,7 +297,31 @@ impl Agent {
 
     /// Read the current state — cheap, lock-and-copy.
     pub fn state(&self) -> AgentStateView {
-        self.inner.state.lock().unwrap().clone()
+        self.inner.hub.view()
+    }
+
+    /// Current state version. Bumped by every state change. Pass it back to
+    /// [`Agent::wait_for_state`] to block until the *next* mutation.
+    pub fn state_version(&self) -> u64 {
+        self.inner.hub.version()
+    }
+
+    /// Block the calling thread until the state's version exceeds
+    /// `last_version`, then return the new version. Returns `0` if the hub
+    /// was closed (via [`Agent::wake_state_waiters`] or [`Agent::Drop`]) —
+    /// callers use that as a signal to stop observing.
+    ///
+    /// Always call [`Agent::state`] *after* this returns to read the new
+    /// view; the version is just a sequence number.
+    pub fn wait_for_state(&self, last_version: u64) -> u64 {
+        self.inner.hub.wait_after(last_version)
+    }
+
+    /// Unblock every thread currently parked in [`Agent::wait_for_state`].
+    /// All such calls return `0`, the standard "stop observing" sentinel.
+    /// Idempotent.
+    pub fn wake_state_waiters(&self) {
+        self.inner.hub.close();
     }
 
     /// Persist a base32 pairing token. If a device has been discovered, the
@@ -286,6 +382,7 @@ impl Agent {
     pub fn shutdown(self) {
         self.inner.shutdown_flag.store(true, Ordering::SeqCst);
         let _ = self.inner.cmd_tx.send(AgentCommand::Shutdown);
+        self.inner.hub.close();
     }
 }
 
@@ -293,6 +390,9 @@ impl Drop for Agent {
     fn drop(&mut self) {
         self.inner.shutdown_flag.store(true, Ordering::SeqCst);
         let _ = self.inner.cmd_tx.send(AgentCommand::Shutdown);
+        // Wake any parked observers so they can release their Agent
+        // references and let the runtime drain.
+        self.inner.hub.close();
     }
 }
 
@@ -314,7 +414,7 @@ fn init_default_tracing() {
 /// Connecting → Authenticated state machine, restarting from the top on any
 /// non-fatal failure.
 async fn supervisor_loop(
-    state: Arc<Mutex<AgentStateView>>,
+    hub: Arc<StateHub>,
     token_store: Arc<dyn TokenStore + Send + Sync>,
     scanner: Box<dyn LinkLocalScanner>,
     mut cmd_rx: mpsc::UnboundedReceiver<AgentCommand>,
@@ -332,11 +432,11 @@ async fn supervisor_loop(
         // session-task loop also drains commands; we just need to keep them
         // moving when no session is active.
         while let Ok(cmd) = cmd_rx.try_recv() {
-            handle_command_idle(cmd, &token_store, &state);
+            handle_command_idle(cmd, &token_store, &hub);
         }
 
         // 1. Discover.
-        set_state(&state, |s| {
+        hub.update(|s| {
             if s.kind != AgentStateKind::Pairing {
                 s.kind = AgentStateKind::Absent;
             }
@@ -347,7 +447,7 @@ async fn supervisor_loop(
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {},
                 Some(cmd) = cmd_rx.recv() => {
-                    handle_command_idle(cmd, &token_store, &state);
+                    handle_command_idle(cmd, &token_store, &hub);
                 },
             };
             continue;
@@ -359,19 +459,19 @@ async fn supervisor_loop(
         let token = match token_store.load(&candidate.device_id) {
             Ok(t) => t,
             Err(TokenStoreError::NotFound(_)) => {
-                set_state(&state, |s| {
+                hub.update(|s| {
                     s.kind = AgentStateKind::Pairing;
                     s.device_serial = candidate.device_id.clone();
                     s.last_message = None;
                 });
                 // Wait for the user to submit a token, or a few seconds, then
                 // re-enumerate (the JetKVM may have moved).
-                wait_for_token_or_timeout(&mut cmd_rx, &token_store, &state, &candidate).await;
+                wait_for_token_or_timeout(&mut cmd_rx, &token_store, &hub, &candidate).await;
                 continue;
             }
             Err(e) => {
                 warn!(error = %e, "keychain load failed; backing off");
-                set_state(&state, |s| {
+                hub.update(|s| {
                     s.kind = AgentStateKind::Transient;
                     s.last_message = Some(format!("keychain: {e}"));
                 });
@@ -381,7 +481,7 @@ async fn supervisor_loop(
         };
 
         // 3. Connect.
-        set_state(&state, |s| {
+        hub.update(|s| {
             s.kind = AgentStateKind::Connecting;
             s.device_serial = candidate.device_id.clone();
             s.last_message = None;
@@ -391,7 +491,7 @@ async fn supervisor_loop(
             Err(TransportError::Unauthorized) => {
                 warn!(device_id = %candidate.device_id, "token rejected; clearing and surfacing Pairing");
                 let _ = token_store.forget(&candidate.device_id);
-                set_state(&state, |s| {
+                hub.update(|s| {
                     s.kind = AgentStateKind::Pairing;
                     s.device_serial = candidate.device_id.clone();
                     s.last_message =
@@ -400,7 +500,7 @@ async fn supervisor_loop(
                 continue;
             }
             Err(TransportError::Forbidden) => {
-                set_state(&state, |s| {
+                hub.update(|s| {
                     s.kind = AgentStateKind::Absent;
                     s.last_message =
                         Some("clipboard_sync is disabled on the JetKVM (toggle in web UI).".into());
@@ -410,7 +510,7 @@ async fn supervisor_loop(
             }
             Err(e) => {
                 warn!(error = %e, "transport::open failed; retry shortly");
-                set_state(&state, |s| {
+                hub.update(|s| {
                     s.kind = AgentStateKind::Transient;
                     s.last_message = Some(format!("{e}"));
                 });
@@ -432,7 +532,7 @@ async fn supervisor_loop(
             }
         }
 
-        set_state(&state, |s| {
+        hub.update(|s| {
             s.kind = AgentStateKind::Authenticated;
             s.device_serial = candidate.device_id.clone();
             s.last_message = None;
@@ -440,10 +540,10 @@ async fn supervisor_loop(
 
         // 5. Hand off to the session task. It returns when the connection
         //    closes; we loop back to discover/connect.
-        match run_session(conn, &mut cmd_rx, &token_store, &state).await {
+        match run_session(conn, &mut cmd_rx, &token_store, &hub).await {
             SessionExit::Shutdown => return,
             SessionExit::Reconnect => {
-                set_state(&state, |s| {
+                hub.update(|s| {
                     s.kind = AgentStateKind::Transient;
                     s.last_message = Some("reconnecting…".into());
                 });
@@ -451,14 +551,14 @@ async fn supervisor_loop(
             }
             SessionExit::TokenInvalid => {
                 let _ = token_store.forget(&candidate.device_id);
-                set_state(&state, |s| {
+                hub.update(|s| {
                     s.kind = AgentStateKind::Pairing;
                     s.device_serial = candidate.device_id.clone();
                     s.last_message = Some("JetKVM rotated the token; please re-pair.".into());
                 });
             }
             SessionExit::ClipboardSyncDisabled => {
-                set_state(&state, |s| {
+                hub.update(|s| {
                     s.kind = AgentStateKind::Absent;
                     s.last_message = Some("clipboard_sync was disabled on the JetKVM.".into());
                 });
@@ -492,7 +592,7 @@ async fn run_discovery(discovery: &Discovery) -> Vec<Candidate> {
 async fn wait_for_token_or_timeout(
     cmd_rx: &mut mpsc::UnboundedReceiver<AgentCommand>,
     token_store: &Arc<dyn TokenStore + Send + Sync>,
-    state: &Arc<Mutex<AgentStateView>>,
+    hub: &Arc<StateHub>,
     candidate: &Candidate,
 ) {
     let deadline = tokio::time::sleep(Duration::from_secs(5));
@@ -501,7 +601,7 @@ async fn wait_for_token_or_timeout(
         tokio::select! {
             _ = &mut deadline => return,
             Some(cmd) = cmd_rx.recv() => {
-                handle_command_idle(cmd, token_store, state);
+                handle_command_idle(cmd, token_store, hub);
                 // After SubmitToken the keystore now has it under either
                 // the device_id or the pending placeholder. Loop back to
                 // discovery, which promotes pending→device_id.
@@ -516,11 +616,11 @@ async fn wait_for_token_or_timeout(
 fn handle_command_idle(
     cmd: AgentCommand,
     token_store: &Arc<dyn TokenStore + Send + Sync>,
-    state: &Arc<Mutex<AgentStateView>>,
+    hub: &Arc<StateHub>,
 ) {
     match cmd {
         AgentCommand::SubmitToken { token, respond } => {
-            let serial = state.lock().unwrap().device_serial.clone();
+            let serial = hub.view().device_serial;
             let key = if serial.is_empty() {
                 PENDING_SERIAL_PLACEHOLDER
             } else {
@@ -533,7 +633,7 @@ fn handle_command_idle(
             let _ = respond.send(res);
         }
         AgentCommand::ForgetToken { respond } => {
-            let serial = state.lock().unwrap().device_serial.clone();
+            let serial = hub.view().device_serial;
             let mut last_err: Option<TokenStoreError> = None;
             if !serial.is_empty() {
                 if let Err(e) = token_store.forget(&serial) {
@@ -584,7 +684,7 @@ async fn run_session(
     mut conn: Connection,
     cmd_rx: &mut mpsc::UnboundedReceiver<AgentCommand>,
     token_store: &Arc<dyn TokenStore + Send + Sync>,
-    state: &Arc<Mutex<AgentStateView>>,
+    hub: &Arc<StateHub>,
 ) -> SessionExit {
     // Build the OS clipboard bridge for this session.
     let bridge = match ClipboardBridge::new() {
@@ -664,7 +764,7 @@ async fn run_session(
             Some(cmd) = cmd_rx.recv() => {
                 match &cmd {
                     AgentCommand::Shutdown => break SessionExit::Shutdown,
-                    _ => handle_command_idle(cmd, token_store, state),
+                    _ => handle_command_idle(cmd, token_store, hub),
                 }
             }
         }
@@ -686,15 +786,6 @@ async fn drain_until_close(conn: &mut Connection) -> SessionExit {
     }
 }
 
-fn set_state(state: &Arc<Mutex<AgentStateView>>, mutate: impl FnOnce(&mut AgentStateView)) {
-    let mut g = state.lock().unwrap();
-    let prev = g.kind.clone();
-    mutate(&mut g);
-    if prev != g.kind {
-        info!(from = ?prev, to = ?g.kind, device_serial = %g.device_serial, "supervisor state changed");
-    }
-}
-
 // Silence unused-import warnings for symbols that are only used by the
 // integration paths (we use them for clarity / future-proofing).
 #[allow(dead_code)]
@@ -706,4 +797,67 @@ fn _refs() {
     };
     let _ = RELAY_PORT;
     let _ = ClipV1Error::Protocol("");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_hub_publishes_and_snapshots() {
+        let hub = StateHub::new();
+        assert_eq!(hub.version(), 0);
+        assert_eq!(hub.view().kind, AgentStateKind::Absent);
+
+        hub.update(|s| {
+            s.kind = AgentStateKind::Pairing;
+            s.device_serial = "dev-123".into();
+        });
+        assert_eq!(hub.version(), 1);
+        assert_eq!(hub.view().kind, AgentStateKind::Pairing);
+        assert_eq!(hub.view().device_serial, "dev-123");
+
+        // Identical write should NOT bump the version.
+        hub.update(|s| {
+            s.kind = AgentStateKind::Pairing;
+            s.device_serial = "dev-123".into();
+        });
+        assert_eq!(hub.version(), 1);
+    }
+
+    #[test]
+    fn state_hub_wait_after_returns_on_change() {
+        let hub = StateHub::new();
+        let hub_for_thread = Arc::clone(&hub);
+        let handle = std::thread::spawn(move || hub_for_thread.wait_after(0));
+
+        // Give the waiter a moment to park on the condvar.
+        std::thread::sleep(Duration::from_millis(50));
+        hub.update(|s| s.kind = AgentStateKind::Connecting);
+
+        let new_version = handle.join().unwrap();
+        assert_eq!(new_version, 1);
+    }
+
+    #[test]
+    fn state_hub_close_unblocks_all_waiters_with_zero() {
+        let hub = StateHub::new();
+        let hub_for_thread = Arc::clone(&hub);
+        let handle = std::thread::spawn(move || hub_for_thread.wait_after(0));
+
+        std::thread::sleep(Duration::from_millis(50));
+        hub.close();
+
+        let version = handle.join().unwrap();
+        assert_eq!(version, 0);
+    }
+
+    #[test]
+    fn state_hub_close_is_idempotent() {
+        let hub = StateHub::new();
+        hub.close();
+        hub.close();
+        // Closed hub returns 0 immediately for any wait_after call.
+        assert_eq!(hub.wait_after(0), 0);
+    }
 }

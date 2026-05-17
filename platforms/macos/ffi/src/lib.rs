@@ -70,6 +70,15 @@ mod ffi {
         #[swift_bridge(swift_name = "isAutostartEnabled")]
         fn is_autostart_enabled(&self) -> bool;
 
+        #[swift_bridge(swift_name = "stateVersion")]
+        fn state_version(&self) -> u64;
+
+        #[swift_bridge(swift_name = "waitForState")]
+        fn wait_for_state(&self, last_version: u64) -> u64;
+
+        #[swift_bridge(swift_name = "wakeStateWaiters")]
+        fn wake_state_waiters(&self);
+
         fn shutdown(self);
     }
 }
@@ -137,6 +146,31 @@ impl AgentHandle {
             .unwrap()
             .is_autostart_enabled()
             .unwrap_or(false)
+    }
+
+    /// Current state version. Pass the result to `wait_for_state` to block
+    /// until the next mutation; pair it with an initial snapshot so the
+    /// observer can't miss an update that fires between read + park.
+    pub fn state_version(&self) -> u64 {
+        self.inner.as_ref().unwrap().state_version()
+    }
+
+    /// Block the calling thread until the agent state version exceeds
+    /// `last_version`. Returns the new version, or `0` once the agent has
+    /// been shut down (a sentinel — Swift treats it as "stop observing").
+    ///
+    /// Intended for a dedicated Swift background `Task.detached`; the
+    /// caller hops to the main actor and re-reads `state_kind` etc. on each
+    /// wakeup.
+    pub fn wait_for_state(&self, last_version: u64) -> u64 {
+        self.inner.as_ref().unwrap().wait_for_state(last_version)
+    }
+
+    /// Unblock every thread currently parked in `wait_for_state` so they
+    /// can release their handles. Called from Swift's `AgentObservable`
+    /// deinit before `shutdown`.
+    pub fn wake_state_waiters(&self) {
+        self.inner.as_ref().unwrap().wake_state_waiters();
     }
 
     pub fn shutdown(mut self) {

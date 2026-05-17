@@ -1,8 +1,13 @@
 //
 //  AgentObservable.swift
-//  @Observable wrapper around the Rust-side AgentHandle. Polls state every
-//  500 ms so SwiftUI views refresh without us having to wire a callback
-//  across the FFI boundary.
+//  @Observable wrapper around the Rust-side AgentHandle.
+//
+//  Event-driven, not poll-based: a dedicated background `Thread` parks
+//  in `handle.waitForState(lastVersion)`, blocked inside Rust's
+//  `Condvar::wait_while` until the supervisor publishes a state mutation.
+//  On each wakeup the thread hops back to the main queue and re-snapshots
+//  the four observable fields, then re-parks. There's no timer, no fixed
+//  poll interval — UIs update with the same latency as the supervisor.
 //
 //  Lives in the `TinypipeCore` Swift Package — the hand-written Swift API
 //  layer that hides the raw `TinypipeFFI` (swift-bridge) types from app
@@ -29,7 +34,7 @@ public enum AgentState: String, CaseIterable, Sendable {
 @Observable
 public final class AgentObservable {
     @ObservationIgnored private let handle: AgentHandle = .init()
-    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var observerThread: Thread?
 
     public private(set) var stateKind: AgentState = .absent
     public private(set) var deviceSerial: String = ""
@@ -37,16 +42,17 @@ public final class AgentObservable {
     public private(set) var autostartEnabled: Bool = false
 
     public init() {
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
-        }
+        // Initial snapshot before the observer parks so there's never a
+        // visible "defaults shown" window between init and the first push.
         refresh()
+        startObserver()
     }
 
     deinit {
-        timer?.invalidate()
-        // AgentHandle's deinit calls the Rust-side __swift_bridge__$AgentHandle$_free,
-        // which drops the Rust Agent and signals its worker thread to stop.
+        // Unblock the observer's `waitForState` so it can release its
+        // captured `AgentHandle` reference; the Rust side's `close()` then
+        // unwinds the supervisor + tokio runtime as `AgentHandle` deinits.
+        handle.wakeStateWaiters()
     }
 
     // MARK: - Computed labels
@@ -74,18 +80,11 @@ public final class AgentObservable {
 
     // MARK: - Actions
 
-    /// Poll the Rust side for current state. Triggered by the timer and after
-    /// any mutation (`submitToken`, `forgetToken`, …).
-    public func refresh() {
-        let kind = handle.stateKind().toString()
-        stateKind = AgentState(rawValue: kind) ?? .unknown
-        deviceSerial = handle.deviceSerial().toString()
-        lastMessage = handle.lastMessage().toString()
-        autostartEnabled = handle.isAutostartEnabled()
-    }
-
     /// Persist a base32 pairing token to the OS keychain. Returns `nil` on
-    /// success or an error message on failure.
+    /// success or an error message on failure. The next supervisor state
+    /// change (typically Pairing → Connecting → Authenticated) lands via
+    /// the observer thread; we still take an immediate snapshot so the UI
+    /// reflects any error in `lastMessage` synchronously.
     public func submitToken(_ base32: String) -> String? {
         let err = handle.submitToken(base32).toString()
         refresh()
@@ -104,5 +103,56 @@ public final class AgentObservable {
         let err = handle.setAutostart(enabled).toString()
         refresh()
         return err.isEmpty ? nil : err
+    }
+
+    // MARK: - Internal
+
+    /// Pull all four observable fields from the Rust side in one go.
+    /// Called from the main actor (init + post-action snapshots + observer
+    /// wakeups dispatched back via `DispatchQueue.main.async`).
+    private func refresh() {
+        let kind = handle.stateKind().toString()
+        stateKind = AgentState(rawValue: kind) ?? .unknown
+        deviceSerial = handle.deviceSerial().toString()
+        lastMessage = handle.lastMessage().toString()
+        autostartEnabled = handle.isAutostartEnabled()
+    }
+
+    /// Spawn the background thread that blocks on `waitForState` and
+    /// dispatches each wakeup back to the main queue.
+    ///
+    /// We use a plain `Thread` rather than a `Task.detached` because the
+    /// inner `waitForState` is a blocking C call — parking it on Swift's
+    /// shared cooperative thread pool would starve other Tasks. A dedicated
+    /// utility-priority thread sidesteps that.
+    private func startObserver() {
+        // Capture the handle by value so the thread holds a strong
+        // reference of its own; that keeps the Rust Agent alive long enough
+        // for the thread to observe the close-sentinel cleanly on shutdown
+        // (see `deinit`).
+        let handle = self.handle
+        let thread = Thread { [weak self] in
+            // Anchor at the current version so we only react to changes
+            // that happen *after* the initial `refresh()` above.
+            var lastVersion = handle.stateVersion()
+            while true {
+                let newVersion = handle.waitForState(lastVersion)
+                if newVersion == 0 {
+                    // Sentinel: the Rust hub was closed (Agent dropped, or
+                    // `wakeStateWaiters` called from our own deinit).
+                    // Releasing `handle` here lets the AgentHandle refcount
+                    // drop to zero so the tokio runtime can drain.
+                    return
+                }
+                lastVersion = newVersion
+                DispatchQueue.main.async { [weak self] in
+                    self?.refresh()
+                }
+            }
+        }
+        thread.name = "tinypipe.AgentObservable.observer"
+        thread.qualityOfService = .utility
+        thread.start()
+        observerThread = thread
     }
 }
