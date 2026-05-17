@@ -90,9 +90,7 @@ impl HidConn {
             return Err(HidError::ShortRead { read: n });
         }
         if wire[0] != REPORT_ID_INPUT {
-            return Err(HidError::UnexpectedReportId {
-                report_id: wire[0],
-            });
+            return Err(HidError::UnexpectedReportId { report_id: wire[0] });
         }
         let frame = Frame::decode(&wire[1..])?;
         trace!(

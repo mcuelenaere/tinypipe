@@ -1,7 +1,8 @@
-//! Smoke test: open the JetKVM clipboard HID interface, drive the handshake
-//! using a token from `--token`, then loop reading frames until interrupted.
+//! Smoke test: open the JetKVM clipboard HID interface, drive the handshake,
+//! and run the full §5 state machine — including PING/PONG, liveness, and
+//! reconnect-on-rebind. Optional `--send-text "..."` emits one CLIPBOARD_WRITE
+//! once we're authenticated.
 //!
-//! Optional `--send-text "..."` emits one CLIPBOARD_WRITE after the handshake.
 //! Set `RUST_LOG=tinypipe_core=debug,smoke=debug` for verbose tracing.
 //!
 //! ```text
@@ -10,28 +11,18 @@
 //!     --send-text "hello from the agent"
 //! ```
 
-use std::time::{Duration, Instant};
-
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::Parser;
-use tracing::{debug, info, warn};
+use crossbeam_channel::unbounded;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use tinypipe_core::{handshake, open_jetkvm};
+use tinypipe_core::{run_blocking, ConnState, RuntimeConfig, RuntimeEvent};
 use tinypipe_protocol::{
     compression::Encoding,
-    decode_token, fragment,
+    decode_token,
     message::{ClipboardWrite, MimeId, Representation},
-    Direction, Frame, Opcode, Reassembled, Reassembler,
 };
-
-/// Liveness PING cadence — send a PING after this much outbound silence.
-const PING_EVERY: Duration = Duration::from_secs(5);
-/// Liveness deadline — close the session after this much inbound silence.
-const LIVENESS_DEADLINE: Duration = Duration::from_secs(15);
-/// Read-poll interval — short enough to service timers, long enough to avoid
-/// busy-looping. hidapi `read_timeout` blocks for this long if no frame.
-const READ_TIMEOUT_MS: i32 = 500;
 
 #[derive(Parser, Debug)]
 #[command(name = "smoke", about = "tinypipe protocol smoke test")]
@@ -41,7 +32,8 @@ struct Args {
     #[arg(long)]
     token: String,
 
-    /// If set, send one CLIPBOARD_WRITE with this text after the handshake.
+    /// If set, send one CLIPBOARD_WRITE with this text after the first
+    /// successful handshake.
     #[arg(long)]
     send_text: Option<String>,
 
@@ -62,150 +54,74 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let token = decode_token(&args.token).context("decode --token")?;
 
-    let hid = open_jetkvm().context("open JetKVM clipboard HID interface")?;
-    info!("HID device opened, starting handshake");
+    let (outbound_tx, outbound_rx) = unbounded::<ClipboardWrite>();
 
-    let (mut session, nonce) =
-        handshake(&hid, &token, args.agent_version).context("handshake")?;
-    info!(nonce = %hex_short(&nonce), "AUTH established");
-
-    if let Some(text) = &args.send_text {
-        send_text(&hid, &mut session, text).context("send CLIPBOARD_WRITE")?;
-        info!("CLIPBOARD_WRITE(text/plain;charset=utf-8) sent: {} bytes plaintext", text.len());
-    }
-
-    run_loop(&hid, &mut session).context("main loop")
-}
-
-fn run_loop(hid: &tinypipe_core::HidConn, session: &mut tinypipe_protocol::Session) -> Result<()> {
-    let mut last_outbound = Instant::now();
-    let mut last_inbound = Instant::now();
-    let mut reassembler = Reassembler::new();
-
-    loop {
-        let now = Instant::now();
-
-        // Liveness deadline: peer absent.
-        if now.duration_since(last_inbound) > LIVENESS_DEADLINE {
-            bail!(
-                "liveness deadline expired ({} s without inbound traffic)",
-                LIVENESS_DEADLINE.as_secs()
-            );
-        }
-
-        // Outbound PING cadence.
-        if now.duration_since(last_outbound) >= PING_EVERY {
-            hid.write_frame(&Frame {
-                opcode: Opcode::PING,
-                last_fragment: true,
-                ack_req: false,
-                payload: Vec::new(),
-            })?;
-            debug!("sent PING");
-            last_outbound = Instant::now();
-        }
-
-        let frame = match hid.read_frame(READ_TIMEOUT_MS)? {
-            Some(f) => f,
-            None => continue,
-        };
-        last_inbound = Instant::now();
-
-        match frame.opcode {
-            Opcode::PING => {
-                hid.write_frame(&Frame {
-                    opcode: Opcode::PONG,
-                    last_fragment: true,
-                    ack_req: false,
-                    payload: Vec::new(),
-                })?;
-                debug!("PING → PONG");
-                last_outbound = Instant::now();
-            }
-            Opcode::PONG => {
-                debug!("PONG");
-            }
-            Opcode::CLIPBOARD_WRITE | Opcode::ACK | Opcode::NACK => {
-                match reassembler.accept(frame)? {
-                    Reassembled::Incomplete => {}
-                    Reassembled::Complete { opcode, sealed } => {
-                        handle_message(session, opcode, &sealed)?;
+    // Side-thread: when we reach Authenticated, fire the one-shot --send-text
+    // if requested. We do this from a thread because run_blocking takes the
+    // main thread.
+    let (state_tx, state_rx) = unbounded::<ConnState>();
+    let send_text = args.send_text.clone();
+    let outbound_tx_clone = outbound_tx.clone();
+    std::thread::spawn(move || {
+        let mut already_sent = false;
+        while let Ok(state) = state_rx.recv() {
+            if state == ConnState::Authenticated && !already_sent {
+                if let Some(text) = &send_text {
+                    let cw = ClipboardWrite {
+                        formats: vec![Representation {
+                            mime_id: MimeId::TEXT_PLAIN_UTF8,
+                            mime_literal: String::new(),
+                            encoding: Encoding::Identity,
+                            data: text.as_bytes().to_vec(),
+                        }],
+                    };
+                    if outbound_tx_clone.send(cw).is_ok() {
+                        info!(bytes = text.len(), "queued one CLIPBOARD_WRITE");
+                        already_sent = true;
                     }
                 }
             }
-            other => {
-                warn!(opcode = other.as_byte(), "ignoring unexpected opcode");
-            }
         }
-    }
-}
+    });
 
-fn handle_message(
-    session: &mut tinypipe_protocol::Session,
-    opcode: Opcode,
-    sealed: &[u8],
-) -> Result<()> {
-    let plaintext = session
-        .open(Direction::DeviceToHost, opcode, sealed)
-        .with_context(|| format!("AEAD-Open opcode={:?}", opcode))?;
+    let mut cfg = RuntimeConfig::new(token);
+    cfg.agent_version = args.agent_version;
 
-    match opcode {
-        Opcode::ACK => {
-            info!(plaintext_len = plaintext.len(), "received ACK (sealed)");
+    // Drop our extra outbound_tx clones inside main so the runtime sees
+    // disconnect when the side thread exits / smoke is Ctrl-C'd. (Side
+    // thread's clone keeps the channel alive until it exits naturally.)
+    info!("starting runtime");
+    run_blocking(cfg, outbound_rx, move |evt| match evt {
+        RuntimeEvent::StateChanged(s) => {
+            info!(?s, "state");
+            let _ = state_tx.send(s);
         }
-        Opcode::NACK => {
-            let reason = plaintext.first().copied();
-            warn!(reason, "received NACK (sealed)");
-        }
-        Opcode::CLIPBOARD_WRITE => {
-            let cw = ClipboardWrite::unmarshal(&plaintext)?;
+        RuntimeEvent::ClipboardReceived(cw) => {
             for rep in &cw.formats {
+                if rep.mime_id == MimeId::TEXT_PLAIN_UTF8 && rep.encoding == Encoding::Identity {
+                    if let Ok(s) = std::str::from_utf8(&rep.data) {
+                        println!("[clipboard] {s}");
+                        continue;
+                    }
+                }
                 info!(
                     mime_id = format!("{:#04x}", rep.mime_id.as_u8()),
                     encoding = format!("{:#04x}", rep.encoding.as_u8()),
                     data_len = rep.data.len(),
-                    "received CLIPBOARD_WRITE format"
+                    "received non-text representation; skipping"
                 );
-                if rep.mime_id == MimeId::TEXT_PLAIN_UTF8
-                    && rep.encoding == Encoding::Identity
-                    && rep.data.len() < 4096
-                {
-                    if let Ok(s) = std::str::from_utf8(&rep.data) {
-                        println!("[clipboard] {}", s);
-                    }
-                }
             }
         }
-        _ => unreachable!(),
-    }
-    Ok(())
-}
+        RuntimeEvent::Nack(reason) => {
+            warn!(?reason, "NACK from JetKVM");
+        }
+        RuntimeEvent::Warning(msg) => {
+            warn!(msg, "runtime warning");
+        }
+    });
 
-fn send_text(
-    hid: &tinypipe_core::HidConn,
-    session: &mut tinypipe_protocol::Session,
-    text: &str,
-) -> Result<()> {
-    let cw = ClipboardWrite {
-        formats: vec![Representation {
-            mime_id: MimeId::TEXT_PLAIN_UTF8,
-            mime_literal: String::new(),
-            encoding: Encoding::Identity,
-            data: text.as_bytes().to_vec(),
-        }],
-    };
-    let plaintext = cw.marshal()?;
-    let sealed = session.seal(Direction::HostToDevice, Opcode::CLIPBOARD_WRITE, &plaintext)?;
-    for frame in fragment(Opcode::CLIPBOARD_WRITE, &sealed) {
-        hid.write_frame(&frame)?;
-    }
+    // run_blocking returns when outbound_tx is fully dropped — i.e. never, in
+    // this example. Keep the variable alive until then.
+    drop(outbound_tx);
     Ok(())
-}
-
-fn hex_short(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<Vec<_>>()
-        .join("")
 }

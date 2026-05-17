@@ -47,11 +47,7 @@ pub enum SessionError {
 
 /// Read one frame, blocking up to `deadline`. Returns `Err(Timeout)` if the
 /// deadline elapses before a frame arrives.
-fn read_until(
-    hid: &HidConn,
-    deadline: Instant,
-    step: &'static str,
-) -> Result<Frame, SessionError> {
+fn read_until(hid: &HidConn, deadline: Instant, step: &'static str) -> Result<Frame, SessionError> {
     loop {
         let now = Instant::now();
         if now >= deadline {
@@ -70,10 +66,23 @@ fn read_until(
 /// Drive the 4-step handshake. Returns a [`Session`] with both AEAD instances
 /// and per-direction counters initialised, plus the JetKVM's HELLO nonce (kept
 /// so callers can re-derive keys or log it).
+///
+/// Uses a 5-second timeout per step (JetKVM responds within a few ms in
+/// practice). For configurable timeouts use [`handshake_with_timeout`].
 pub fn handshake(
     hid: &HidConn,
     token: &[u8; 32],
     agent_version: u16,
+) -> Result<(Session, [u8; NONCE_LEN]), SessionError> {
+    handshake_with_timeout(hid, token, agent_version, Duration::from_secs(5))
+}
+
+/// Like [`handshake`] but with a caller-controlled per-step timeout.
+pub fn handshake_with_timeout(
+    hid: &HidConn,
+    token: &[u8; 32],
+    agent_version: u16,
+    step_timeout: Duration,
 ) -> Result<(Session, [u8; NONCE_LEN]), SessionError> {
     // Step 1: agent → JetKVM HELLO.
     let agent_hello = HelloPayload {
@@ -92,7 +101,7 @@ pub fn handshake(
     // Step 2: JetKVM → agent HELLO. Allow up to 5 s — JetKVM responds instantly
     // when the channel is idle; if we don't hear back in 5 s something is
     // wrong (or another process is sitting on the hidraw device).
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + step_timeout;
     let resp = read_until(hid, deadline, "JetKVM HELLO")?;
     if resp.opcode != Opcode::HELLO {
         return Err(SessionError::UnexpectedOpcode {
@@ -138,7 +147,7 @@ pub fn handshake(
     // followed immediately by `state := AUTH`). To accept that ACK, we derive
     // the session keys NOW and AEAD-open the next frame.
     let session = Session::derive(token, &nonce)?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + step_timeout;
     let resp = read_until(hid, deadline, "JetKVM ACK")?;
 
     match resp.opcode {
