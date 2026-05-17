@@ -46,7 +46,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use tinypipe_protocol::{decode_token, TokenError, TOKEN_LEN};
 
@@ -553,17 +553,26 @@ async fn supervisor_loop(
         };
 
         // 4. Persist the candidate to the cache so the next launch can skip
-        //    discovery.
-        if let Ok(mut cfg) = Config::load() {
-            cfg.device_cache = Some(DeviceCache {
-                device_id: candidate.device_id.clone(),
-                interface: candidate.interface.clone(),
-                link_local: candidate.peer.to_string(),
-                tcp_port: candidate.tcp_port,
-            });
-            if let Err(e) = cfg.save() {
-                warn!(error = %e, "failed to persist device_cache to config");
+        //    discovery. Resolve scope_id back to a name here — kernel
+        //    indexes aren't stable across reboots, so the persisted form
+        //    is the interface name.
+        if let Some(iface_name) = discovery::if_indextoname(candidate.scope_id) {
+            if let Ok(mut cfg) = Config::load() {
+                cfg.device_cache = Some(DeviceCache {
+                    device_id: candidate.device_id.clone(),
+                    interface: iface_name,
+                    link_local: candidate.peer.to_string(),
+                    tcp_port: candidate.tcp_port,
+                });
+                if let Err(e) = cfg.save() {
+                    warn!(error = %e, "failed to persist device_cache to config");
+                }
             }
+        } else {
+            trace!(
+                scope_id = candidate.scope_id,
+                "candidate has no resolvable interface name; skipping cache write"
+            );
         }
 
         hub.update(|s| {
@@ -603,12 +612,16 @@ async fn supervisor_loop(
 }
 
 /// Best-effort conversion from a persisted [`DeviceCache`] back into a
-/// [`Candidate`] we can attempt a connect against. Returns `None` if the
-/// stored `link_local` isn't a parseable IPv6 address.
+/// [`Candidate`] we can attempt a connect against. Returns `None` if:
+/// - the stored `link_local` isn't a parseable IPv6 address; or
+/// - the stored `interface` name no longer resolves to a kernel scope id
+///   (the NIC has vanished — e.g. JetKVM plugged into a different USB
+///   port; we'll just wait for a beacon instead).
 fn cached_to_candidate(cache: DeviceCache) -> Option<Candidate> {
     let ll = cache.link_local.parse::<std::net::Ipv6Addr>().ok()?;
+    let scope_id = discovery::scope_id_for(&cache.interface)?;
     Some(Candidate {
-        interface: cache.interface,
+        scope_id,
         peer: ll,
         device_id: cache.device_id,
         tcp_port: cache.tcp_port,

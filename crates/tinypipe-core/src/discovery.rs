@@ -28,12 +28,13 @@
 //!
 //! ## Layout
 //!
-//! - [`Candidate`] — one `(interface, peer, device_id, tcp_port)` tuple.
+//! - [`Candidate`] — one `(scope_id, peer, device_id, tcp_port)` tuple.
 //! - [`BeaconPayload`] — the JSON shape we deserialize from beacons.
 //! - [`start_beacon_listener`] — spawns the tokio task, returns the
 //!   receiver end of the candidate channel.
-//! - [`scope_id_for`] — looks up the kernel scope id for a named
-//!   interface (used by `transport.rs` for outbound TCP connect).
+//! - [`scope_id_for`] / [`if_indextoname`] — interface index ↔ name
+//!   conversion at the persistence + log boundaries (the runtime hot
+//!   path uses scope ids directly).
 //! - [`rustls_client_config_insecure`] — TLS config with the cert
 //!   verifier replaced by a no-op (USB is point-to-point; the token is
 //!   the authenticator).
@@ -67,10 +68,20 @@ pub struct BeaconPayload {
 }
 
 /// One concrete candidate built from a received beacon.
+///
+/// Carries `scope_id: u32` rather than an interface name string because
+/// the listener already has the scope id from `SocketAddrV6::scope_id()`
+/// and the outbound TCP `connect()` wants a scope id, not a name. The
+/// name-resolution helpers ([`if_indextoname`] / [`scope_id_for`]) are
+/// only used at persistence / log boundaries.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Candidate {
-    /// Host-side interface name (e.g. `"en7"`, `"usb0"`).
-    pub interface: String,
+    /// Kernel-assigned scope id of the receiving interface. Used directly
+    /// by `transport::open` to build a zoned `SocketAddrV6` for the TCP
+    /// connect. Not stable across reboots / USB re-plug, so we never
+    /// persist it — the cache stores `interface_name` and we resolve at
+    /// restore time via [`scope_id_for`].
+    pub scope_id: u32,
     /// JetKVM's IPv6 link-local address. Always `fe80::/10`.
     pub peer: Ipv6Addr,
     /// `device_id` field from the beacon. Stable across reboots.
@@ -136,30 +147,24 @@ async fn run_beacon_listener(tx: mpsc::Sender<Candidate>) -> Result<(), Discover
     let bind = SocketAddr::from((Ipv6Addr::UNSPECIFIED, BEACON_PORT));
     socket.bind(&bind.into())?;
 
-    // Join ff02::1 on every plausible interface.
-    let interfaces = enumerate_interfaces();
-    debug!(
-        ?interfaces,
-        "joining ff02::1 on plausible interfaces (skipping loopback / awdl / tun)"
-    );
+    // Join ff02::1 on every kernel-known interface. We don't bother
+    // filtering by name — kernel rejects multicast joins on interfaces
+    // that don't support them (point-to-point tunnels, etc.) with
+    // EINVAL, which we trace-log and skip.
     let mut joined = 0;
-    for (idx, name) in &interfaces {
-        if !is_plausible_jetkvm_interface(name) {
-            continue;
+    for (idx, _name) in enumerate_interfaces() {
+        match socket.join_multicast_v6(&BEACON_MULTICAST, idx) {
+            Ok(()) => joined += 1,
+            Err(e) => trace!(idx, error = %e, "join_multicast_v6 failed; skipping"),
         }
-        if let Err(e) = socket.join_multicast_v6(&BEACON_MULTICAST, *idx) {
-            // Some interfaces (DOWN, no IPv6) reject the join. Not fatal —
-            // skip and continue.
-            trace!(iface = %name, idx, error = %e, "join_multicast_v6 failed; skipping");
-            continue;
-        }
-        joined += 1;
     }
     if joined == 0 {
         warn!(
             "joined ff02::1 on 0 interfaces; beacon discovery will not see any \
              JetKVMs until at least one usable interface comes up"
         );
+    } else {
+        debug!(joined, "joined ff02::1 multicast group");
     }
 
     let socket: std::net::UdpSocket = socket.into();
@@ -178,31 +183,24 @@ async fn run_beacon_listener(tx: mpsc::Sender<Candidate>) -> Result<(), Discover
             // multicast loopback on some kernels).
             continue;
         }
-        let scope = from6.scope_id();
-        let Some(iface) = if_indextoname(scope) else {
-            trace!(
-                scope,
-                "received beacon with unresolvable scope_id; dropping"
-            );
-            continue;
-        };
+        let scope_id = from6.scope_id();
 
         let payload = match parse_beacon(&buf[..n]) {
             Ok(p) => p,
             Err(e) => {
-                trace!(error = %e, iface = %iface, %peer, "dropping malformed beacon");
+                trace!(error = %e, scope_id, %peer, "dropping malformed beacon");
                 continue;
             }
         };
 
         let candidate = Candidate {
-            interface: iface,
+            scope_id,
             peer,
             device_id: payload.device_id,
             tcp_port: payload.tcp_port,
         };
         debug!(
-            iface = %candidate.interface,
+            scope_id = candidate.scope_id,
             %peer,
             device_id = %candidate.device_id,
             tcp_port = candidate.tcp_port,
@@ -347,23 +345,6 @@ pub fn enumerate_interfaces() -> Vec<(u32, String)> {
     }
 }
 
-/// Predicate that filters out interfaces that can never host a JetKVM.
-/// Used to keep the beacon listener from joining `ff02::1` on loopback,
-/// Apple AWDL (`awdl0` / `llw0`), and VPN tunnels (`utun*` / `tun*` /
-/// `tap*`).
-pub fn is_plausible_jetkvm_interface(iface: &str) -> bool {
-    if iface == "lo0" || iface == "lo" {
-        return false;
-    }
-    if iface.starts_with("utun") || iface.starts_with("tun") || iface.starts_with("tap") {
-        return false;
-    }
-    if iface.starts_with("awdl") || iface.starts_with("llw") {
-        return false;
-    }
-    true
-}
-
 // ─── TLS config ────────────────────────────────────────────────────────────
 
 /// Build a rustls `ClientConfig` with cert verification disabled. Suitable
@@ -474,18 +455,6 @@ mod tests {
         let raw = br#"{"product":"JetKVM","device_id":"x","protocol_version":1}"#;
         let err = parse_beacon(raw).unwrap_err();
         assert!(matches!(err, DiscoveryError::Json(_)));
-    }
-
-    #[test]
-    fn is_plausible_jetkvm_interface_filters() {
-        assert!(is_plausible_jetkvm_interface("en7"));
-        assert!(is_plausible_jetkvm_interface("usb0"));
-        assert!(is_plausible_jetkvm_interface("enp0s20f0u1"));
-        assert!(!is_plausible_jetkvm_interface("lo0"));
-        assert!(!is_plausible_jetkvm_interface("awdl0"));
-        assert!(!is_plausible_jetkvm_interface("llw0"));
-        assert!(!is_plausible_jetkvm_interface("utun3"));
-        assert!(!is_plausible_jetkvm_interface("tun0"));
     }
 
     #[cfg(unix)]

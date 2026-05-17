@@ -197,10 +197,12 @@ pub async fn open_with_hello_timeout(
     token: &[u8; 32],
     hello_timeout: Duration,
 ) -> Result<Connection, TransportError> {
-    // 1. TCP connect with the zoned address. `scope_id` follows the discovery
-    //    helper; we fall back to 0 if the lookup fails (single-NIC case).
-    let scope_id = crate::discovery::scope_id_for(&candidate.interface).unwrap_or(0);
-    let sock_addr = std::net::SocketAddrV6::new(candidate.peer, candidate.tcp_port, 0, scope_id);
+    // 1. TCP connect with the zoned address. The scope_id is already on
+    //    `candidate` (filled by the beacon listener from
+    //    `SocketAddrV6::scope_id()`, or by the cache-restore path from
+    //    `scope_id_for(&persisted_iface_name)`).
+    let sock_addr =
+        std::net::SocketAddrV6::new(candidate.peer, candidate.tcp_port, 0, candidate.scope_id);
     let tcp = TcpStream::connect(sock_addr).await?;
 
     // 2. TLS without verification.

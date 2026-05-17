@@ -135,13 +135,15 @@ fn real_main() -> Result<()> {
     let beacon_rx = match &args.target {
         Some((iface, addr, port)) => {
             info!(iface = %iface, %addr, port, "using --target; skipping beacon discovery");
+            let scope_id = tinypipe_core::scope_id_for(iface)
+                .ok_or_else(|| anyhow::anyhow!("no interface named {iface:?} on this host"))?;
             // Pre-load the channel with one candidate, then keep re-sending
             // every 5 s (matching the JetKVM beacon cadence) so the
             // supervisor can reconnect after a session drops without us
             // needing to relaunch the smoke binary.
             let (tx, rx) = tokio::sync::mpsc::channel::<Candidate>(2);
             let candidate = Candidate {
-                interface: iface.clone(),
+                scope_id,
                 peer: *addr,
                 // device_id of "target" — under --target we're a one-off
                 // test, not a paired install; the agent will use this as
