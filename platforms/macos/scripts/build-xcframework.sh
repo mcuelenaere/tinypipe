@@ -8,6 +8,7 @@
 # Outputs:
 #   platforms/macos/build/                          (universal staticlib + bridge sources)
 #   platforms/macos/TinypipeCore.xcframework/       (final artifact)
+#   platforms/macos/Sources/TinypipeCoreSwift/      (generated Swift wrappers, refreshed)
 #
 # Usage:
 #   ./platforms/macos/scripts/build-xcframework.sh         # release build (default)
@@ -84,11 +85,18 @@ xcodebuild -create-xcframework \
     -headers "$BUILD_DIR/headers" \
     -output "$XCFRAMEWORK"
 
+# Refresh the Swift bridge sources consumed by the SPM TinypipeCoreSwift target.
+SWIFT_TARGET_DIR="$REPO_ROOT/platforms/macos/Sources/TinypipeCoreSwift"
+echo "==> Refreshing Swift bridge sources at $SWIFT_TARGET_DIR"
+mkdir -p "$SWIFT_TARGET_DIR"
+cp "$GENERATED/SwiftBridgeCore.swift" "$SWIFT_TARGET_DIR/"
+cp "$GENERATED/TinypipeCore/TinypipeCore.swift" "$SWIFT_TARGET_DIR/"
+
 echo "==> Done"
 echo
 echo "Artifacts:"
 echo "  $XCFRAMEWORK"
+echo "  $SWIFT_TARGET_DIR/SwiftBridgeCore.swift"
+echo "  $SWIFT_TARGET_DIR/TinypipeCore.swift"
 echo
-echo "Swift sources for the Swift app to import alongside:"
-echo "  $GENERATED/SwiftBridgeCore.swift"
-echo "  $GENERATED/TinypipeCore/TinypipeCore.swift"
+echo "Next: from platforms/macos/, run \`swift run TinypipeApp\`"

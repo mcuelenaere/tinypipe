@@ -13,6 +13,14 @@ crates/tinypipe-core/generated/
 platforms/macos/build/
 platforms/macos/TinypipeCore.xcframework/
 
+# Generated Swift bridge sources — also produced by build-xcframework.sh.
+platforms/macos/Sources/TinypipeCoreSwift/SwiftBridgeCore.swift
+platforms/macos/Sources/TinypipeCoreSwift/TinypipeCore.swift
+
+# Swift Package Manager build dir
+platforms/macos/.build/
+platforms/macos/.swiftpm/
+
 # macOS
 .DS_Store
 *.swp
