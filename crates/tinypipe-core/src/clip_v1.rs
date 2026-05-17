@@ -89,7 +89,16 @@ pub trait EnvelopeSink: Send {
 /// `agent.rs`. Tests call them directly.
 pub struct ClipDriver {
     bridge: Arc<ClipboardBridge>,
-    peer: PeerCapabilities,
+
+    /// Capabilities advertised by the peer's Hello. Stays `None` until
+    /// the peer sends Hello — when no client is connected on the other
+    /// side of the relay's WebRTC `host_bridge`, this is permanently
+    /// None and we just don't emit outbound offers (per the spec:
+    /// "MUST NOT send messages gated by a feature the peer did not
+    /// advertise"). Inbound offers / responses are still processed
+    /// regardless: the sender's choice of compression rides in the
+    /// payload itself, no peer-capability lookup needed.
+    peer: Option<PeerCapabilities>,
 
     /// Monotonic offer-id we attach to our outbound `ClipboardOfferV1`s.
     next_outbound_offer_id: u32,
@@ -115,10 +124,10 @@ struct LocalOffer {
 }
 
 impl ClipDriver {
-    pub fn new(bridge: Arc<ClipboardBridge>, peer: PeerCapabilities) -> Self {
+    pub fn new(bridge: Arc<ClipboardBridge>) -> Self {
         Self {
             bridge,
-            peer,
+            peer: None,
             next_outbound_offer_id: 0,
             last_peer_offer_id: 0,
             pending_inbound_requests: HashSet::new(),
@@ -126,13 +135,30 @@ impl ClipDriver {
         }
     }
 
+    /// Returns `true` once the peer's Hello has arrived. The session
+    /// loop uses this to decide whether to log "waiting for client" vs
+    /// "client connected" UI hints.
+    pub fn peer_connected(&self) -> bool {
+        self.peer.is_some()
+    }
+
     /// Take a snapshot of the OS clipboard and emit a `ClipboardOfferV1`.
-    /// Returns `Ok(None)` when the clipboard had nothing forwardable (e.g.
-    /// only types outside the Async Clipboard set).
+    /// Returns `Ok(None)` when:
+    /// - the clipboard had nothing forwardable (only types outside the
+    ///   Async Clipboard set); or
+    /// - no peer Hello has arrived yet (no client connected on the
+    ///   relay's other side — we don't send offers into a void).
     pub fn build_local_offer(
         &mut self,
         reps: Vec<Representation>,
     ) -> Result<Option<(Envelope, u32)>, ClipV1Error> {
+        if self.peer.is_none() {
+            // Per spec: "MUST NOT send messages gated by a feature the
+            // peer did not advertise." Without a Hello we don't know if
+            // the peer supports FEATURE_CLIPBOARD_WRITE_V1; assume no.
+            trace!("local clipboard change ignored — no peer Hello yet");
+            return Ok(None);
+        }
         let filtered: Vec<Representation> = reps
             .into_iter()
             .filter(|r| is_async_clipboard_mime(&r.mime))
@@ -193,7 +219,14 @@ impl ClipDriver {
     }
 
     fn choose_outbound_compression(&self, rep: &Representation) -> Compression {
-        let peer_takes_deflate = self.peer.compressions.contains(&Compression::Deflate);
+        // `peer` is guaranteed Some here — `build_local_offer` short-
+        // circuits early when None, and `build_format_body` only runs
+        // through that path. The unwrap_or below is defensive only.
+        let peer_takes_deflate = self
+            .peer
+            .as_ref()
+            .map(|p| p.compressions.contains(&Compression::Deflate))
+            .unwrap_or(false);
         let is_text = rep.mime.starts_with("text/") || rep.mime == "image/svg+xml";
         if peer_takes_deflate && is_text && rep.bytes.len() >= TEXT_DEFLATE_MIN_BYTES {
             Compression::Deflate
@@ -211,8 +244,35 @@ impl ClipDriver {
             return Err(ClipV1Error::Protocol("envelope without message"));
         };
         match msg {
-            envelope::Message::Hello(_) => {
-                warn!("unexpected Hello after handshake");
+            envelope::Message::Hello(hello) => {
+                // First Hello from the peer means a client just connected
+                // on the other side of the relay; record capabilities so
+                // outbound offers can start flowing.
+                match crate::transport::parse_peer_hello(hello) {
+                    Ok(caps) => {
+                        let had_peer = self.peer.is_some();
+                        let supports_clipboard =
+                            caps.supports_feature(tinypipe_protocol::v1::Feature::ClipboardWriteV1);
+                        self.peer = Some(caps);
+                        if !had_peer {
+                            info!(
+                                supports_clipboard_write_v1 = supports_clipboard,
+                                "peer Hello received; clipboard sync active"
+                            );
+                            if !supports_clipboard {
+                                warn!(
+                                    "peer did not advertise FEATURE_CLIPBOARD_WRITE_V1; \
+                                     outbound offers will still be sent but the peer may ignore them"
+                                );
+                            }
+                        } else {
+                            trace!("peer sent a second Hello; refreshed capabilities");
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "peer Hello rejected; clipboard sync unavailable until next reconnect");
+                    }
+                }
                 Ok(Vec::new())
             }
             envelope::Message::Offer(offer) => self.handle_peer_offer(offer),
@@ -564,6 +624,52 @@ mod tests {
                 panic!("ClipboardBridge::new() unavailable; run on a desktop session");
             }
         };
-        ClipDriver::new(bridge, peer)
+        let mut driver = ClipDriver::new(bridge);
+        driver.peer = Some(peer);
+        driver
+    }
+
+    #[test]
+    fn build_local_offer_returns_none_without_peer_hello() {
+        let bridge = match ClipboardBridge::new() {
+            Ok(b) => Arc::new(b),
+            Err(_) => return, // no desktop session on this host
+        };
+        let mut driver = ClipDriver::new(bridge);
+        assert!(!driver.peer_connected());
+        let reps = vec![Representation {
+            mime: "text/plain;charset=utf-8".into(),
+            bytes: b"hello".to_vec(),
+        }];
+        let out = driver.build_local_offer(reps).unwrap();
+        assert!(out.is_none(), "expected None until peer Hello arrives");
+    }
+
+    #[test]
+    fn handle_inbound_hello_populates_peer() {
+        let bridge = match ClipboardBridge::new() {
+            Ok(b) => Arc::new(b),
+            Err(_) => return,
+        };
+        let mut driver = ClipDriver::new(bridge);
+        assert!(!driver.peer_connected());
+
+        let hello_env =
+            codec::envelope_with(envelope::Message::Hello(tinypipe_protocol::v1::Hello {
+                protocol_version: 1,
+                compressions: vec![Compression::None as i32, Compression::Deflate as i32],
+                supported_features: vec![tinypipe_protocol::v1::Feature::ClipboardWriteV1 as i32],
+            }));
+        let outbox = driver.handle_inbound(hello_env).unwrap();
+        assert!(outbox.is_empty(), "Hello should not trigger a reply");
+        assert!(driver.peer_connected());
+
+        // After peer Hello, build_local_offer is no longer short-circuited.
+        let reps = vec![Representation {
+            mime: "text/plain;charset=utf-8".into(),
+            bytes: b"hello".to_vec(),
+        }];
+        let out = driver.build_local_offer(reps).unwrap();
+        assert!(out.is_some());
     }
 }
