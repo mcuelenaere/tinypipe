@@ -508,6 +508,30 @@ async fn supervisor_loop(
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
+            Err(TransportError::HelloTimeout(_)) => {
+                // The WS upgrade succeeded but the relay's far side — the
+                // JetKVM web UI's WebRTC `host_bridge` data channel —
+                // never produced a Hello. Almost always means no web-UI
+                // client is connected on the JetKVM side, so our Hello
+                // gets bridged into a void. Back off significantly so we
+                // don't churn the relay every ~6 s; periodic retries are
+                // still useful for picking the connection up automatically
+                // once the user opens the JetKVM web UI.
+                warn!(
+                    "JetKVM relay accepted us but no web-UI client is on the \
+                     other side — backing off"
+                );
+                hub.update(|s| {
+                    s.kind = AgentStateKind::Transient;
+                    s.last_message = Some(
+                        "JetKVM reachable but no web-UI client connected. \
+                         Open the JetKVM web UI to enable clipboard sync."
+                            .into(),
+                    );
+                });
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                continue;
+            }
             Err(e) => {
                 warn!(error = %e, "transport::open failed; retry shortly");
                 hub.update(|s| {
