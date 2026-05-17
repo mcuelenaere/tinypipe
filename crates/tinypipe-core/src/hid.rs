@@ -56,6 +56,18 @@ pub struct HidConn {
     device: HidDevice,
 }
 
+/// Identity of a discovered JetKVM clipboard interface. Filled in by
+/// [`discover_jetkvm`] before we open the device — handy for picking the
+/// right keychain account (account = serial number).
+#[derive(Clone, Debug)]
+pub struct JetKvmInfo {
+    /// USB iSerialNumber, lower-cased and trimmed. Falls back to
+    /// `"jetkvm-default"` when the JetKVM advertises an empty serial.
+    pub serial: String,
+    pub vendor_id: u16,
+    pub product_id: u16,
+}
+
 impl HidConn {
     /// Send one frame to the device. Always emits Report ID 2 (output).
     pub fn write_frame(&self, frame: &Frame) -> Result<(), HidError> {
@@ -103,6 +115,22 @@ impl HidConn {
     }
 }
 
+/// Enumerate connected HID devices and return the identity of the first
+/// JetKVM clipboard interface, without opening it. Lets callers look up the
+/// pairing token (keyed by serial) before they spend a HID handle.
+pub fn discover_jetkvm() -> Result<JetKvmInfo, HidError> {
+    let api = HidApi::new()?;
+    let info = api
+        .device_list()
+        .find(|d| d.usage_page() == JETKVM_USAGE_PAGE && d.usage() == JETKVM_USAGE)
+        .ok_or(HidError::NotFound)?;
+    Ok(JetKvmInfo {
+        serial: normalize_serial(info.serial_number()),
+        vendor_id: info.vendor_id(),
+        product_id: info.product_id(),
+    })
+}
+
 /// Enumerate connected HID devices and open the first one matching JetKVM's
 /// clipboard signature (Usage Page `0xFF54`, Usage `0x4B56`).
 ///
@@ -130,4 +158,33 @@ pub fn open_jetkvm() -> Result<HidConn, HidError> {
     );
     let device = info.open_device(&api)?;
     Ok(HidConn { device })
+}
+
+/// Lower-case + trim the iSerialNumber, with a stable fallback for empty
+/// strings (JetKVM lets the user clear it via the web UI).
+fn normalize_serial(raw: Option<&str>) -> String {
+    let s = raw.unwrap_or("").trim().to_ascii_lowercase();
+    if s.is_empty() {
+        "jetkvm-default".to_string()
+    } else {
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_serial;
+
+    #[test]
+    fn empty_serial_uses_fallback() {
+        assert_eq!(normalize_serial(None), "jetkvm-default");
+        assert_eq!(normalize_serial(Some("")), "jetkvm-default");
+        assert_eq!(normalize_serial(Some("   ")), "jetkvm-default");
+    }
+
+    #[test]
+    fn normalizes_case_and_whitespace() {
+        assert_eq!(normalize_serial(Some("  ABC123  ")), "abc123");
+        assert_eq!(normalize_serial(Some("JetKVM-7")), "jetkvm-7");
+    }
 }

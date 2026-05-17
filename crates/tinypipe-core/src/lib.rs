@@ -11,12 +11,19 @@
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+pub mod autostart;
 pub mod clipboard;
+pub mod config;
 pub mod hid;
 pub mod runtime;
+pub mod secrets;
 pub mod session;
 
 pub use clipboard::{ClipboardBridge, ClipboardError, WatcherHandle};
-pub use hid::{open_jetkvm, HidConn, HidError, JETKVM_USAGE, JETKVM_USAGE_PAGE};
-pub use runtime::{run_blocking, ConnState, RuntimeConfig, RuntimeEvent};
+pub use config::{Config, ConfigError};
+pub use hid::{
+    discover_jetkvm, open_jetkvm, HidConn, HidError, JetKvmInfo, JETKVM_USAGE, JETKVM_USAGE_PAGE,
+};
+pub use runtime::{run_blocking, ConnState, RuntimeConfig, RuntimeEvent, RuntimeExitReason};
+pub use secrets::{KeyringStore, TokenStore, TokenStoreError};
 pub use session::{handshake, handshake_with_timeout, SessionError};

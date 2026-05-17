@@ -70,6 +70,18 @@ pub enum RuntimeEvent {
     Warning(String),
 }
 
+/// Reason [`run_blocking`] returned. Lets the caller decide whether to
+/// quit, prompt for a new token, etc.
+#[must_use = "use the exit reason to decide whether to forget the keychain token"]
+#[derive(Debug, Eq, PartialEq)]
+pub enum RuntimeExitReason {
+    /// Caller dropped `outbound_rx` — clean shutdown requested.
+    Shutdown,
+    /// JetKVM rejected our pairing token (BadHmac during handshake). The
+    /// caller should clear the stored token and prompt the user to re-pair.
+    TokenInvalid,
+}
+
 /// Run the runtime in a blocking loop on the current thread.
 ///
 /// The runtime treats a `Disconnected` error on `outbound_rx` (i.e. the
@@ -78,7 +90,7 @@ pub fn run_blocking(
     cfg: RuntimeConfig,
     outbound_rx: Receiver<ClipboardWrite>,
     mut on_event: impl FnMut(RuntimeEvent),
-) {
+) -> RuntimeExitReason {
     let emit = &mut |e: RuntimeEvent| on_event(e);
     loop {
         emit(RuntimeEvent::StateChanged(ConnState::Connecting));
@@ -89,14 +101,15 @@ pub fn run_blocking(
                 emit(RuntimeEvent::Warning(format!("HID open: {e}")));
                 emit(RuntimeEvent::StateChanged(ConnState::Disconnected));
                 if sleep_or_stop(cfg.reconnect_backoff, &outbound_rx) {
-                    return;
+                    return RuntimeExitReason::Shutdown;
                 }
                 continue;
             }
         };
 
         match drive_session(&cfg, &hid, &outbound_rx, emit) {
-            Ok(SessionExit::Shutdown) => return,
+            Ok(SessionExit::Shutdown) => return RuntimeExitReason::Shutdown,
+            Ok(SessionExit::TokenInvalid) => return RuntimeExitReason::TokenInvalid,
             Ok(SessionExit::Reconnect(reason)) => {
                 emit(RuntimeEvent::Warning(format!("reconnect: {reason}")));
             }
@@ -109,7 +122,7 @@ pub fn run_blocking(
         // Fall through: HID dropped here; outer loop reopens.
         emit(RuntimeEvent::StateChanged(ConnState::Disconnected));
         if sleep_or_stop(cfg.reconnect_backoff, &outbound_rx) {
-            return;
+            return RuntimeExitReason::Shutdown;
         }
     }
 }
@@ -120,6 +133,9 @@ enum SessionExit {
     /// HID error, liveness expiry, 3-strike AEAD failure, NACK(token-rotated),
     /// or other reason that requires closing + reopening the HID device.
     Reconnect(String),
+    /// JetKVM rejected our token (handshake `NACK(bad-hmac)`). No reason to
+    /// retry — the stored token is stale.
+    TokenInvalid,
 }
 
 /// Drive one session lifecycle on an already-open HID. Handles
@@ -139,6 +155,12 @@ fn drive_session(
         ) {
             Ok(ok) => ok,
             Err(SessionError::Hid(e)) => return Ok(SessionExit::Reconnect(format!("hid: {e}"))),
+            Err(SessionError::HandshakeNack {
+                reason: Some(NackReason::BadHmac),
+            }) => {
+                emit(RuntimeEvent::Nack(NackReason::BadHmac));
+                return Ok(SessionExit::TokenInvalid);
+            }
             Err(SessionError::HandshakeNack { reason }) => {
                 if let Some(r) = reason {
                     emit(RuntimeEvent::Nack(r));
