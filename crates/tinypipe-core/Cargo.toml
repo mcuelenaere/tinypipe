@@ -29,8 +29,21 @@ keyring = { version = "3", default-features = false, features = ["apple-native",
 auto-launch = "0.5"
 directories = "5"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"
 data-encoding = "2"
+# Async runtime for discovery / transport. `full` is overkill in unit tests
+# but the binaries pull it in regardless; the swift-feature build is
+# already heavy so we don't bother slimming.
+tokio = { version = "1", features = ["full"] }
+# rustls 0.23 + tokio-rustls 0.26 give us async TLS with a custom server-cert
+# verifier (USB is point-to-point — the token authenticates the peer).
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging", "ring"] }
+rustls-pki-types = "1"
+# Cross-platform interface + address enumeration for IPv6 link-local
+# discovery. Linux: getifaddrs(3). macOS: same. Windows: GetAdaptersAddresses.
+if-addrs = "0.15"
 swift-bridge = { version = "0.1", optional = true }
 
 [build-dependencies]

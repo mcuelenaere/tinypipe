@@ -41,6 +41,21 @@ pub struct Config {
     /// `tracing` env-filter directive (e.g. `tinypipe_core=debug,smoke=info`).
     /// When `None`, the binary uses its built-in default.
     pub log_filter: Option<String>,
+    /// Last-known JetKVM addressing. Populated on first successful pairing;
+    /// subsequent launches connect directly here and only re-enumerate on
+    /// failure (see [`crate::discovery`]).
+    pub device_cache: Option<DeviceCache>,
+}
+
+/// Cached JetKVM addressing, persisted across launches.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub struct DeviceCache {
+    /// `device_id` from `/info`. Stable across reboots; the cache key.
+    pub device_id: String,
+    /// Host-side interface (e.g. `"en7"`).
+    pub interface: String,
+    /// JetKVM's IPv6 link-local address.
+    pub link_local: String,
 }
 
 impl Config {
@@ -94,6 +109,11 @@ mod tests {
         let c = Config {
             autostart: true,
             log_filter: Some("tinypipe_core=debug".to_string()),
+            device_cache: Some(DeviceCache {
+                device_id: "abc123".to_string(),
+                interface: "en7".to_string(),
+                link_local: "fe80::02ab:cdff:fe12:3456".to_string(),
+            }),
         };
         let s = toml::to_string_pretty(&c).unwrap();
         let back: Config = toml::from_str(&s).unwrap();

@@ -14,11 +14,16 @@
 pub mod agent;
 pub mod autostart;
 pub mod config;
+pub mod discovery;
 pub mod secrets;
 
 #[cfg(feature = "swift")]
 mod swift_bridge;
 
 pub use agent::{Agent, AgentError, AgentStateKind, AgentStateView};
-pub use config::{Config, ConfigError};
+pub use config::{Config, ConfigError, DeviceCache};
+pub use discovery::{
+    Candidate, Discovery, DiscoveryConfig, DiscoveryError, JetKvmInfo, LinkLocalScanner,
+    StaticScanner, SystemLinkLocalScanner, RELAY_PORT,
+};
 pub use secrets::{KeyringStore, TokenStore, TokenStoreError};
