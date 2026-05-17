@@ -39,8 +39,10 @@
 //!   verifier replaced by a no-op (USB is point-to-point; the token is
 //!   the authenticator).
 
+use std::collections::HashSet;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{ClientConfig, RootCertStore, SignatureScheme};
@@ -134,92 +136,149 @@ pub fn start_beacon_listener() -> mpsc::Receiver<Candidate> {
     rx
 }
 
+/// How often to re-enumerate interfaces and join `ff02::1` on any
+/// freshly-arrived ones. Worst-case discovery latency for a freshly-
+/// plugged JetKVM is one tick interval plus the first beacon (JetKVM
+/// bursts 3 packets in the first ~250 ms after listener-up). 2 s
+/// strikes a reasonable balance: snappy hotplug pickup, negligible
+/// syscall overhead.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
 async fn run_beacon_listener(tx: mpsc::Sender<Candidate>) -> Result<(), DiscoveryError> {
     use socket2::{Domain, Protocol, Socket, Type};
 
-    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_only_v6(true)?;
-    socket.set_reuse_address(true)?;
+    let raw = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    raw.set_only_v6(true)?;
+    raw.set_reuse_address(true)?;
     #[cfg(unix)]
-    socket.set_reuse_port(true)?;
-    socket.set_nonblocking(true)?;
-
+    raw.set_reuse_port(true)?;
+    raw.set_nonblocking(true)?;
     let bind = SocketAddr::from((Ipv6Addr::UNSPECIFIED, BEACON_PORT));
-    socket.bind(&bind.into())?;
+    raw.bind(&bind.into())?;
 
-    // Join ff02::1 on every kernel-known interface. We don't bother
-    // filtering by name — kernel rejects multicast joins on interfaces
-    // that don't support them (point-to-point tunnels, etc.) with
-    // EINVAL, which we trace-log and skip.
-    let mut joined = 0;
-    for (idx, _name) in enumerate_interfaces() {
-        match socket.join_multicast_v6(&BEACON_MULTICAST, idx) {
-            Ok(()) => joined += 1,
-            Err(e) => trace!(idx, error = %e, "join_multicast_v6 failed; skipping"),
-        }
-    }
-    if joined == 0 {
+    let socket: std::net::UdpSocket = raw.into();
+    let socket = tokio::net::UdpSocket::from_std(socket)?;
+
+    // Track every interface index we've decided about. `joined` are
+    // ones currently in the kernel's multicast filter for our socket;
+    // `failed` are ones that returned an error from join_multicast_v6
+    // (point-to-point tunnels etc. — retrying every 2 s would just
+    // spam trace logs). USB-hotplug additions land in neither set, so
+    // each `refresh_joins` tick re-attempts them.
+    let mut state = JoinState::default();
+    refresh_joins(&socket, &mut state);
+    if state.joined.is_empty() {
         warn!(
             "joined ff02::1 on 0 interfaces; beacon discovery will not see any \
              JetKVMs until at least one usable interface comes up"
         );
-    } else {
-        debug!(joined, "joined ff02::1 multicast group");
     }
 
-    let socket: std::net::UdpSocket = socket.into();
-    let socket = tokio::net::UdpSocket::from_std(socket)?;
+    let mut tick = tokio::time::interval(REFRESH_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await; // swallow the immediate first tick
 
     let mut buf = [0u8; 8 * 1024];
     loop {
-        let (n, from) = socket.recv_from(&mut buf).await?;
-        let SocketAddr::V6(from6) = from else {
-            continue;
-        };
-        let peer = *from6.ip();
-        if peer.segments()[0] & 0xffc0 != 0xfe80 {
-            // Not a link-local sender; the relay only beacons from
-            // fe80::/10. Ignore anything else (could be from us via
-            // multicast loopback on some kernels).
+        tokio::select! {
+            _ = tick.tick() => {
+                refresh_joins(&socket, &mut state);
+            }
+            recv = socket.recv_from(&mut buf) => {
+                let (n, from) = recv?;
+                if !handle_recv(&buf[..n], from, &tx) {
+                    debug!("candidate channel closed; beacon listener exiting");
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// Per-socket multicast-join bookkeeping.
+#[derive(Default)]
+struct JoinState {
+    joined: HashSet<u32>,
+    failed: HashSet<u32>,
+}
+
+/// Walk the current kernel interface list and join `ff02::1` on any
+/// indexes we haven't already tried. Called once at listener startup
+/// and on every [`REFRESH_INTERVAL`] tick so USB-hotplugged NICs get
+/// subscribed without restarting the agent.
+fn refresh_joins(socket: &tokio::net::UdpSocket, state: &mut JoinState) {
+    let mut newly_joined = 0;
+    for (idx, _name) in enumerate_interfaces() {
+        if state.joined.contains(&idx) || state.failed.contains(&idx) {
             continue;
         }
-        let scope_id = from6.scope_id();
-
-        let payload = match parse_beacon(&buf[..n]) {
-            Ok(p) => p,
+        match socket.join_multicast_v6(&BEACON_MULTICAST, idx) {
+            Ok(()) => {
+                state.joined.insert(idx);
+                newly_joined += 1;
+            }
             Err(e) => {
-                trace!(error = %e, scope_id, %peer, "dropping malformed beacon");
-                continue;
-            }
-        };
-
-        let candidate = Candidate {
-            scope_id,
-            peer,
-            device_id: payload.device_id,
-            tcp_port: payload.tcp_port,
-        };
-        debug!(
-            scope_id = candidate.scope_id,
-            %peer,
-            device_id = %candidate.device_id,
-            tcp_port = candidate.tcp_port,
-            "beacon received"
-        );
-
-        // The channel is bounded to 32; if the supervisor is busy and the
-        // queue fills, drop the beacon (we don't need every single one —
-        // JetKVM keeps re-emitting them).
-        match tx.try_send(candidate) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                trace!("candidate channel full; supervisor will pick up the next beacon");
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                debug!("candidate channel closed; beacon listener exiting");
-                return Ok(());
+                trace!(idx, error = %e, "join_multicast_v6 failed; marking permanent skip");
+                state.failed.insert(idx);
             }
         }
+    }
+    if newly_joined > 0 {
+        debug!(
+            newly_joined,
+            total_joined = state.joined.len(),
+            "subscribed to ff02::1 on new interfaces"
+        );
+    }
+}
+
+/// Decode one received datagram and forward it as a [`Candidate`] if
+/// it's a valid JetKVM beacon. Returns `false` only when the candidate
+/// channel is closed — that's the listener's signal to exit.
+fn handle_recv(bytes: &[u8], from: SocketAddr, tx: &mpsc::Sender<Candidate>) -> bool {
+    let SocketAddr::V6(from6) = from else {
+        return true;
+    };
+    let peer = *from6.ip();
+    if peer.segments()[0] & 0xffc0 != 0xfe80 {
+        // Not a link-local sender; the relay only beacons from
+        // fe80::/10. Ignore anything else (could be from us via
+        // multicast loopback on some kernels).
+        return true;
+    }
+    let scope_id = from6.scope_id();
+
+    let payload = match parse_beacon(bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            trace!(error = %e, scope_id, %peer, "dropping malformed beacon");
+            return true;
+        }
+    };
+
+    let candidate = Candidate {
+        scope_id,
+        peer,
+        device_id: payload.device_id,
+        tcp_port: payload.tcp_port,
+    };
+    debug!(
+        scope_id = candidate.scope_id,
+        %peer,
+        device_id = %candidate.device_id,
+        tcp_port = candidate.tcp_port,
+        "beacon received"
+    );
+
+    // Bounded channel: drop if full (JetKVM keeps re-emitting beacons,
+    // so the supervisor will see the next one).
+    match tx.try_send(candidate) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            trace!("candidate channel full; supervisor will pick up the next beacon");
+            true
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
     }
 }
 
