@@ -530,9 +530,10 @@ mod linux {
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     pub fn candidates() -> Vec<(String, Ipv6Addr)> {
+        prime_neighbor_cache();
         let output = match Command::new("ndp").args(["-an"]).output() {
             Ok(o) => o,
             Err(e) => {
@@ -549,6 +550,55 @@ mod macos {
             return Vec::new();
         }
         parse_ndp_an(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    /// macOS evicts stale IPv6 neighbor entries fairly aggressively, so
+    /// `ndp -an` at agent startup can miss the JetKVM even when the kernel
+    /// is otherwise routing fine to it. Multicasting an ICMPv6 echo to
+    /// `ff02::1` on each plausible interface causes every link-local
+    /// neighbor to reply; the kernel populates the neighbor cache as a
+    /// side effect of receiving those replies. ping6 itself returns after
+    /// the first reply (typically the host's own loopback), but later
+    /// replies keep arriving and the kernel processes them regardless.
+    ///
+    /// Cost: one ICMPv6 packet per plausible interface (so a handful on
+    /// a normal Mac) plus ~300 ms of wall-clock sleep so the replies have
+    /// landed by the time we read `ndp -an`. Runs once per discovery
+    /// cycle (the supervisor's outer loop is ≥ 5 s between cycles).
+    fn prime_neighbor_cache() {
+        let Ok(output) = Command::new("ifconfig").arg("-l").output() else {
+            return;
+        };
+        let list = String::from_utf8_lossy(&output.stdout);
+        let mut children = Vec::new();
+        for iface in list.split_whitespace() {
+            if !is_plausible_jetkvm_interface(iface) {
+                continue;
+            }
+            // `-c 1` send one packet, `-i 1` interval (irrelevant for one
+            // packet but required by the parser), `-I <iface>` scope.
+            // stdout / stderr to /dev/null — we want the side-effects on
+            // the kernel's neighbor cache, not the printed output.
+            if let Ok(child) = Command::new("ping6")
+                .args(["-c", "1", "-i", "1", "-I", iface, "ff02::1"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                children.push(child);
+            }
+        }
+        // Let multicast replies trickle in. 300 ms is plenty on USB
+        // CDC-NCM (typical round-trip < 5 ms); leaves room for slower
+        // links if anything's running over Wi-Fi.
+        std::thread::sleep(Duration::from_millis(300));
+        // Reap pings — most have exited already (they bail after the first
+        // reply they see). Belt-and-suspenders kill in case any are still
+        // blocked on a slow link.
+        for mut child in children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     pub(super) fn parse_ndp_an(stdout: &str) -> Vec<(String, Ipv6Addr)> {
