@@ -71,7 +71,7 @@ Receivers MUST reject any envelope whose `version` is not `1` by closing the Web
 
 ## Hello
 
-`Hello` is the very first envelope each side sends after the WS upgrade. It announces what compression algorithms the sender can **decode** and which features it supports.
+`Hello` announces what compression algorithms the sender can **decode** and which features it supports. The dance is **client-initiated**: the client (web UI on the JetKVM's WebRTC `host_bridge`) sends its `Hello` first; the agent responds with its own `Hello` on the same WS. The agent MUST NOT send `Hello` on WS-open — the WS sits idle until a client engages.
 
 ```
 message Hello {
@@ -86,6 +86,7 @@ Rules:
 - `protocol_version` is `1` in v1; same value as the envelope's `version` byte. It's carried redundantly to support a v2 endpoint negotiating down to v1 with a v1 peer.
 - `compressions` is the list of algorithms this sender can DECODE. Senders MUST include `COMPRESSION_NONE` and SHOULD include `COMPRESSION_DEFLATE`. Senders MUST NOT use a compression the peer did not advertise.
 - `supported_features` gates optional message types. v1 endpoints MUST include `FEATURE_CLIPBOARD_WRITE_V1`, which enables `ClipboardOfferV1` / `ClipboardRequestV1` / `ClipboardResponseV1`.
+- The agent MUST reply to **every** inbound `Hello` from the client with its own `Hello` on the same WS. The relay forwards WS frames byte-for-byte and never tells the agent when a client connects or disconnects, so subsequent `Hello`s on a single WS may come from a brand-new client whose view of the agent's capabilities is still empty; the agent has no way to distinguish "duplicate Hello from the same client" from "first Hello from a new client".
 - Either side MAY send `ClipboardOfferV1` immediately after sending its own `Hello` — receiving the peer's `Hello` is required only for picking compressions and gating feature-specific messages.
 - Receivers MUST tolerate unknown enum values in `compressions` and `supported_features` (proto3 preserves them as numerics). Unknown values are simply not selected.
 
@@ -205,7 +206,10 @@ Per-representation policy:
 WS upgrade succeeds
         │
         ▼
-both sides send Hello (in either order)
+WS sits idle (modulo pings) until a client engages
+        │
+        ▼
+client ships its Hello → agent replies with its Hello
         │
         ▼
 clipboard events flow as Offer / Request / Response

@@ -681,9 +681,12 @@ async fn run_session(
         }
     };
 
-    // Driver starts without peer capabilities — they arrive when the
-    // peer's Hello flows in via `next_envelope` (could be immediate if
-    // a client is already connected, or never if not).
+    // Driver starts without peer capabilities. The Hello dance is
+    // client-initiated: when a client (web UI) connects on the other
+    // side of the relay, it ships its Hello over the WS; the driver's
+    // `handle_inbound` records its caps and pushes our Hello back as
+    // the reply, which this loop sends below. With no client connected
+    // the WS sits idle (only pings flow); that's fine.
     let mut driver = ClipDriver::new(Arc::clone(&bridge));
     let (tick_tx, mut tick_rx) = mpsc::unbounded_channel::<()>();
     let watcher = match bridge.spawn_watcher(tick_tx) {

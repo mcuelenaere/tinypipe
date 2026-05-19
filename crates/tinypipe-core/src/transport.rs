@@ -11,15 +11,13 @@
 //!    `Authorization: Bearer <hyphen-grouped base32 token>` header. The
 //!    hyphen grouping is cosmetic but matches what `FormatTokenForDisplay`
 //!    shows in the UI, making relay logs grep-friendly.
-//! 4. Send our [`v1::Hello`] as the first frame and return immediately.
-//!    We do **not** wait for the peer's Hello — when no client (web UI)
-//!    is connected on the other side of the relay's WebRTC `host_bridge`,
-//!    no Hello flows back to us. That's the steady-state "agent
-//!    installed, waiting for a client" mode; not an error. The session
-//!    loop in `agent.rs` consumes the peer's Hello whenever it does
-//!    arrive (via [`parse_peer_hello`] and `ClipDriver::handle_inbound`)
-//!    and only then starts emitting clipboard offers.
-//! 5. Hand the caller a [`Connection`] that streams `v1::Envelope`s.
+//! 4. Hand the caller a [`Connection`] that streams `v1::Envelope`s. We
+//!    do **not** send our [`v1::Hello`] on WS-open. The Hello dance is
+//!    client-initiated: when a client (web UI) eventually connects on
+//!    the other side of the relay's WebRTC `host_bridge`, it ships its
+//!    own Hello; `ClipDriver::handle_inbound` then responds with ours.
+//!    Until that happens the WS sits idle (modulo pings) — the
+//!    steady-state "agent installed, waiting for a client" mode.
 //!
 //! Errors are typed so the supervisor task in `agent.rs` can map them to
 //! UI states:
@@ -213,10 +211,11 @@ where
     }
 }
 
-/// Open a TLS-WebSocket connection to a discovered candidate and send
-/// our Hello. Returns immediately after the Hello byte goes out — we do
-/// **not** wait for the peer's Hello (see the module-level doc comment
-/// for why).
+/// Open a TLS-WebSocket connection to a discovered candidate. Returns
+/// the [`Connection`] as soon as the upgrade succeeds — we do **not**
+/// send our Hello here. The Hello dance is client-initiated: the agent
+/// ships its Hello in response to the client's Hello, not on WS-open
+/// (see the module-level doc comment).
 pub async fn open(candidate: &Candidate, token: &[u8; 32]) -> Result<Connection, TransportError> {
     // 1. TCP connect with the zoned address. The scope_id is already on
     //    `candidate` (filled by the beacon listener from
@@ -249,7 +248,7 @@ pub async fn open(candidate: &Candidate, token: &[u8; 32]) -> Result<Connection,
         .body(())
         .map_err(|e| TransportError::Handshake(format!("build request: {e}")))?;
 
-    let (mut ws, response) = match client_async_with_config(req, tls_stream, None).await {
+    let (ws, response) = match client_async_with_config(req, tls_stream, None).await {
         Ok(pair) => pair,
         Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
             return Err(map_http_status(resp.status().as_u16()));
@@ -259,17 +258,11 @@ pub async fn open(candidate: &Candidate, token: &[u8; 32]) -> Result<Connection,
 
     debug!(status = %response.status(), "WS upgrade succeeded");
 
-    // 4. Send our Hello as the first frame. We DON'T wait for the peer's
-    //    Hello — when no client (web UI) is connected on the other side
-    //    of the relay's WebRTC `host_bridge`, no Hello flows back. That's
-    //    the steady-state "agent installed, waiting for a client" mode,
-    //    not an error. The peer's Hello arrives as a normal envelope when
-    //    a client eventually connects; `ClipDriver::handle_inbound` reads
-    //    it and stores the resulting `PeerCapabilities`.
-    let our_hello = build_hello();
-    let our_bytes = codec::encode_envelope(&our_hello)?;
-    ws.send(Message::Binary(Bytes::from(our_bytes))).await?;
-
+    // 4. Done — the WS is open and idle. We do NOT send our Hello here:
+    //    the client (web UI on the other side of the relay's WebRTC
+    //    `host_bridge`) initiates the Hello dance, and `ClipDriver`
+    //    responds with ours from the read loop. With no client connected
+    //    yet, the WS sits idle modulo pings.
     Ok(Connection {
         ws,
         last_recv: Instant::now(),

@@ -245,9 +245,15 @@ impl ClipDriver {
         };
         match msg {
             envelope::Message::Hello(hello) => {
-                // First Hello from the peer means a client just connected
-                // on the other side of the relay; record capabilities so
-                // outbound offers can start flowing.
+                // Hello from the peer means a client (web UI) is engaging
+                // on the other side of the relay. The relay forwards WS
+                // frames byte-for-byte and does NOT tell us when clients
+                // connect or disconnect — so every inbound Hello could be
+                // a brand-new client whose peerHello is still nil. We
+                // reply to every Hello unconditionally (the dance is
+                // client-initiated — we do not send Hello on WS-open),
+                // which costs ~10 bytes per reply and keeps multiple
+                // client engagements over the same WS working.
                 match crate::transport::parse_peer_hello(hello) {
                     Ok(caps) => {
                         let had_peer = self.peer.is_some();
@@ -266,14 +272,14 @@ impl ClipDriver {
                                 );
                             }
                         } else {
-                            trace!("peer sent a second Hello; refreshed capabilities");
+                            trace!("peer sent another Hello; refreshed capabilities");
                         }
                     }
                     Err(e) => {
                         warn!(error = %e, "peer Hello rejected; clipboard sync unavailable until next reconnect");
                     }
                 }
-                Ok(Vec::new())
+                Ok(vec![crate::transport::build_hello()])
             }
             envelope::Message::Offer(offer) => self.handle_peer_offer(offer),
             envelope::Message::Request(req) => self.handle_peer_request(req),
@@ -646,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn handle_inbound_hello_populates_peer() {
+    fn handle_inbound_hello_populates_peer_and_always_replies() {
         let bridge = match ClipboardBridge::new() {
             Ok(b) => Arc::new(b),
             Err(_) => return,
@@ -660,8 +666,23 @@ mod tests {
                 compressions: vec![Compression::None as i32, Compression::Deflate as i32],
                 supported_features: vec![tinypipe_protocol::v1::Feature::ClipboardWriteV1 as i32],
             }));
-        let outbox = driver.handle_inbound(hello_env).unwrap();
-        assert!(outbox.is_empty(), "Hello should not trigger a reply");
+
+        // Every inbound Hello must trigger an outbound Hello — the relay
+        // forwards WS frames byte-for-byte and never tells us when a
+        // client connects or disconnects, so a second Hello on the same
+        // WS could be a brand-new client that needs our caps too.
+        for i in 0..3 {
+            let outbox = driver.handle_inbound(hello_env.clone()).unwrap();
+            assert_eq!(
+                outbox.len(),
+                1,
+                "iteration {i}: inbound Hello must trigger our Hello"
+            );
+            match outbox[0].message.as_ref().expect("envelope has message") {
+                envelope::Message::Hello(h) => assert_eq!(h.protocol_version, 1),
+                other => panic!("iteration {i}: expected our outbound Hello, got {other:?}"),
+            }
+        }
         assert!(driver.peer_connected());
 
         // After peer Hello, build_local_offer is no longer short-circuited.
