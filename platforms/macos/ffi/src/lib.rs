@@ -21,7 +21,12 @@
 
 mod logger;
 
-use tinypipe_core::{Agent, AgentStateKind, AgentStateView};
+use std::net::Ipv6Addr;
+
+use tinypipe_core::{
+    is_usb_link_local, Agent, AgentStateKind, AgentStateView, Candidate, KeyringStore,
+};
+use tokio::sync::mpsc;
 
 /// Encode an [`AgentStateView`] as a plain string. Swift parses with a small
 /// switch — see `TinypipeApp/Sources/AgentObservable.swift` (added in a
@@ -75,6 +80,15 @@ mod ffi {
         #[swift_bridge(swift_name = "setLogFilter")]
         fn set_log_filter(&self, spec: &str) -> String;
 
+        #[swift_bridge(swift_name = "addCandidate")]
+        fn add_candidate(
+            &self,
+            scope_id: u32,
+            peer: &str,
+            device_id: &str,
+            tcp_port: u16,
+        ) -> String;
+
         #[swift_bridge(swift_name = "stateVersion")]
         fn state_version(&self) -> u64;
 
@@ -91,8 +105,15 @@ mod ffi {
 /// Newtype wrapping the real [`Agent`]. The bridge macro needs methods on a
 /// type by name; using a wrapper keeps the swift-bridge module from picking
 /// up unrelated impls on `Agent`.
+///
+/// `candidate_tx` is held so [`Self::add_candidate`] (called by Swift's
+/// `Discovery` class when `NWBrowser`/`DNSServiceBrowse` resolves a new
+/// JetKVM) can push into the same channel the agent's supervisor is
+/// pulling from. Capacity 32 — plenty for typical discovery rates; we
+/// drop on overflow rather than block Swift's discovery queue.
 pub struct AgentHandle {
     inner: Option<Agent>,
+    candidate_tx: mpsc::Sender<Candidate>,
 }
 
 impl AgentHandle {
@@ -105,8 +126,15 @@ impl AgentHandle {
         // `try_init` on a stderr fmt subscriber (which would otherwise
         // win the race + black-hole logs in the LSUIElement app).
         logger::install(initial_log_filter);
+        // The supervisor pulls candidates from `rx`; Swift pushes into
+        // `tx` via `add_candidate`. No in-Rust discovery on macOS —
+        // it's all driven by Swift's `Discovery` going through
+        // `mDNSResponder` (the firewall-whitelisted system service).
+        let (tx, rx) = mpsc::channel::<Candidate>(32);
+        let store = Box::new(KeyringStore::new());
         AgentHandle {
-            inner: Some(Agent::start()),
+            inner: Some(Agent::start_with(store, Some(rx))),
+            candidate_tx: tx,
         }
     }
 
@@ -174,6 +202,45 @@ impl AgentHandle {
         match logger::set_filter(spec) {
             Ok(()) => String::new(),
             Err(e) => e,
+        }
+    }
+
+    /// Push a discovered JetKVM candidate from Swift's `Discovery` into
+    /// the supervisor. Empty string on success; error message on bad
+    /// address / closed channel.
+    ///
+    /// `peer` is the bare IPv6 string with no scope suffix
+    /// (e.g. `"fe80::02ab:cdff:fe12:3456"`). The interface index goes
+    /// in `scope_id` separately. We filter to `fe80::/10` here — any
+    /// non-link-local advertisement is silently dropped, since the
+    /// JetKVM relay only binds to its USB-side link-local address.
+    pub fn add_candidate(
+        &self,
+        scope_id: u32,
+        peer: &str,
+        device_id: &str,
+        tcp_port: u16,
+    ) -> String {
+        let parsed: Ipv6Addr = match peer.parse() {
+            Ok(a) => a,
+            Err(e) => return format!("bad peer address {peer:?}: {e}"),
+        };
+        if !is_usb_link_local(&parsed) {
+            // Not USB-side; advertisement came in over LAN/Wi-Fi.
+            // Treat as success (no point spamming an error) but skip.
+            return String::new();
+        }
+        let candidate = Candidate {
+            scope_id,
+            peer: parsed,
+            device_id: device_id.to_string(),
+            tcp_port,
+        };
+        match self.candidate_tx.try_send(candidate) {
+            Ok(()) => String::new(),
+            // Drop on overflow — the next browser update will retry.
+            Err(mpsc::error::TrySendError::Full(_)) => String::new(),
+            Err(mpsc::error::TrySendError::Closed(_)) => "candidate channel closed".to_string(),
         }
     }
 

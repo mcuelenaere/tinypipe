@@ -19,9 +19,12 @@
 //! on Windows for the same reason. Linux uses an in-process Rust crate
 //! (`mdns-sd`) because no equivalent firewall gate exists there.
 //!
-//! - **macOS**: Swift `NWBrowser` in the FFI crate; pushes resolved
-//!   instances into the agent's candidate channel via the
-//!   `AgentHandle::add_candidate` FFI method.
+//! - **macOS**: Swift `Discovery` (lower-level `DNSServiceBrowse` /
+//!   `DNSServiceResolve` / `DNSServiceGetAddrInfo` via the `dnssd`
+//!   system module — same `mDNSResponder` daemon `NWBrowser` uses,
+//!   but with direct access to the resolved IPv6 + interface index
+//!   without a wasted TCP probe). Pushes resolved instances into the
+//!   agent's candidate channel via `AgentHandle::add_candidate`.
 //! - **Linux**: in-process `mdns-sd` browser, spawned from
 //!   [`Agent::start`].
 //! - **Windows**: WinRT `Windows.Networking.ServiceDiscovery.Dnssd`
@@ -227,7 +230,9 @@ mod tests {
     #[test]
     fn is_usb_link_local_matches_fe80_slash_10() {
         assert!(is_usb_link_local(&"fe80::1".parse().unwrap()));
-        assert!(is_usb_link_local(&"fe80::02ab:cdff:fe12:3456".parse().unwrap()));
+        assert!(is_usb_link_local(
+            &"fe80::02ab:cdff:fe12:3456".parse().unwrap()
+        ));
         assert!(is_usb_link_local(&"febf::1".parse().unwrap())); // last in /10
         assert!(!is_usb_link_local(&"fec0::1".parse().unwrap()));
         assert!(!is_usb_link_local(&"2001:db8::1".parse().unwrap()));

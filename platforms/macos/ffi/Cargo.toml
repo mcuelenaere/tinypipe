@@ -26,6 +26,10 @@ tracing = "0.1"
 # for live-reloading the filter from the macOS UI.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-oslog = "0.3"
+# Just `mpsc::Sender<Candidate>` for the candidate channel that Swift's
+# NWBrowser pushes into. `sync` is the only tokio feature we need here;
+# the broader `full` set is already pulled in transitively by tinypipe-core.
+tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [build-dependencies]
 swift-bridge-build = "0.1"

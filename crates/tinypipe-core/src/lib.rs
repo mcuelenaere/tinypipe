@@ -27,7 +27,5 @@ pub use clipboard::{
     ClipboardBridge, ClipboardError, Representation, WatcherHandle, MIME_IMAGE_PNG, MIME_TEXT_HTML,
     MIME_TEXT_PLAIN, MIME_URI_LIST,
 };
-pub use discovery::{
-    if_indextoname, is_usb_link_local, scope_id_for, Candidate, DiscoveryError,
-};
+pub use discovery::{if_indextoname, is_usb_link_local, scope_id_for, Candidate, DiscoveryError};
 pub use secrets::{KeyringStore, TokenStore, TokenStoreError};

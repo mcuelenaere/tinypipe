@@ -3154,6 +3154,7 @@ dependencies = [
  "swift-bridge",
  "swift-bridge-build",
  "tinypipe-core",
+ "tokio",
  "tracing",
  "tracing-oslog",
  "tracing-subscriber",

@@ -35,6 +35,7 @@ public enum AgentState: String, CaseIterable, Sendable {
 public final class AgentObservable {
     @ObservationIgnored private let handle: AgentHandle
     @ObservationIgnored private var observerThread: Thread?
+    @ObservationIgnored private let discovery: Discovery
 
     public private(set) var stateKind: AgentState = .absent
     public private(set) var deviceSerial: String = ""
@@ -67,16 +68,25 @@ public final class AgentObservable {
         // — without this, anything emitted between Agent::start and a
         // follow-up `setLogFilter` call would leak at the default.
         self.handle = AgentHandle(Self.initialLogFilterSpec())
+        // mDNS discovery via `mDNSResponder` (Application-Firewall-
+        // whitelisted). Pushes resolved candidates into the supervisor
+        // via the handle's `addCandidate` FFI route. Started immediately
+        // after the handle so we don't miss any advertisements.
+        self.discovery = Discovery(agent: handle)
         // Initial snapshot before the observer parks so there's never a
         // visible "defaults shown" window between init and the first push.
         refresh()
         startObserver()
+        discovery.start()
     }
 
     deinit {
-        // Unblock the observer's `waitForState` so it can release its
-        // captured `AgentHandle` reference; the Rust side's `close()` then
-        // unwinds the supervisor + tokio runtime as `AgentHandle` deinits.
+        // Order matters: tear down discovery first so no in-flight
+        // mDNS callback can hit a freed AgentHandle, then unblock the
+        // observer's `waitForState` so it can release its captured
+        // handle reference. The Rust side's `close()` then unwinds the
+        // supervisor + tokio runtime as `AgentHandle` deinits.
+        discovery.cancel()
         handle.wakeStateWaiters()
     }
 
