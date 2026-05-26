@@ -14,7 +14,9 @@ use native_windows_gui as nwg;
 use nwg::NativeUi;
 use tracing::{info, warn};
 
-use tinypipe_core::{Agent, AgentStateKind, AgentStateView};
+use tinypipe_core::{Agent, AgentStateKind, AgentStateView, KeyringStore};
+
+use crate::discovery;
 
 pub fn run() -> Result<()> {
     nwg::init().map_err(|e| anyhow!("nwg::init: {e:?}"))?;
@@ -23,10 +25,20 @@ pub fn run() -> Result<()> {
     let app_data = TinypipeApp::default();
     let app = TinypipeApp::build_ui(app_data).map_err(|e| anyhow!("build_ui: {e:?}"))?;
 
+    // Start the WinRT mDNS browser FIRST so the receiver is ready by
+    // the time the supervisor starts pulling from it. Browser parks on
+    // its own thread and pushes Candidates into the channel below via
+    // WinRT event callbacks fired off the system thread pool.
+    let candidates_rx = discovery::start_browser();
     // Start the Rust agent. The Agent owns its own worker thread; we just
     // poll its state from the UI thread's 500 ms timer. Wrap in Rc so the
-    // pair / settings sub-windows can share a reference.
-    *app.agent.borrow_mut() = Some(Rc::new(Agent::start()));
+    // pair / settings sub-windows can share a reference. `start_with`
+    // takes the candidate receiver — without this the supervisor would
+    // sit in Absent forever.
+    *app.agent.borrow_mut() = Some(Rc::new(Agent::start_with(
+        Box::new(KeyringStore::new()),
+        Some(candidates_rx),
+    )));
     info!("agent started");
     app.refresh();
 

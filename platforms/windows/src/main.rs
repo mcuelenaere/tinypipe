@@ -9,6 +9,9 @@
 use tracing_subscriber::EnvFilter;
 
 #[cfg(target_os = "windows")]
+mod discovery;
+
+#[cfg(target_os = "windows")]
 mod windows_impl;
 
 #[cfg(target_os = "windows")]
