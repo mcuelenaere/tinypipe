@@ -21,6 +21,14 @@ import Darwin
 import Foundation
 import TinypipeFFI
 import dnssd
+import os
+
+/// Shared logger for the discovery subsystem. Writes to the same
+/// `app.tinypipe` os_log subsystem the Rust side uses, under a distinct
+/// `discovery` category so it's filterable separately from `agent`:
+///
+///   log stream --predicate 'subsystem == "app.tinypipe"' --level debug
+private let discoveryLog = Logger(subsystem: "app.tinypipe", category: "discovery")
 
 /// Browses for JetKVM agent endpoints and pushes each resolved instance
 /// into the Rust supervisor. Owned by `AgentObservable`. Lifecycle:
@@ -52,6 +60,14 @@ public final class Discovery {
     /// instance. Strong references; sessions remove themselves on
     /// completion. Accessed only from `queue`.
     private var sessions: [ObjectIdentifier: ResolveSession] = [:]
+
+    /// Instance names we've already started resolving and haven't seen a
+    /// `Remove` for. Dedups repeated `Add` callbacks for the same service
+    /// — `DNSServiceBrowse` can re-fire `Add` (cache refresh, per-
+    /// interface sightings, short-TTL churn), and without this each
+    /// re-Add would spin up a fresh Resolve + GetAddrInfo burst. Cleared
+    /// by `cancelInternal`. Accessed only from `queue`.
+    private var knownInstances: Set<String> = []
 
     public init(agent: AgentHandle) {
         self.agent = agent
@@ -102,6 +118,13 @@ public final class Discovery {
     }
 
     fileprivate func handleBrowseAdd(name: String, regtype: String, domain: String, interfaceIndex: UInt32) {
+        if knownInstances.contains(name) {
+            discoveryLog.debug("mDNS Add (duplicate, skipping resolve): \(name, privacy: .public)")
+            return
+        }
+        knownInstances.insert(name)
+        discoveryLog.debug(
+            "mDNS Add: \(name, privacy: .public) iface=\(interfaceIndex) — resolving")
         let session = ResolveSession(
             owner: self,
             agent: agent,
@@ -113,6 +136,16 @@ public final class Discovery {
         )
         sessions[ObjectIdentifier(session)] = session
         session.start()
+    }
+
+    fileprivate func handleBrowseRemove(name: String) {
+        // Drop from the dedup set so a genuine re-appearance (device
+        // re-plugged, goodbye+re-announce) resolves again. Any in-flight
+        // session for this name finishes or fails naturally; we don't
+        // force-cancel it.
+        if knownInstances.remove(name) != nil {
+            discoveryLog.debug("mDNS Remove: \(name, privacy: .public)")
+        }
     }
 
     fileprivate func sessionDidFinish(_ session: ResolveSession) {
@@ -128,6 +161,7 @@ public final class Discovery {
             session.cancel()
         }
         sessions.removeAll()
+        knownInstances.removeAll()
     }
 }
 
@@ -223,10 +257,16 @@ private final class ResolveSession {
             return
         }
         // `addCandidate` validates the address is fe80::/10 and pushes
-        // into the supervisor's channel. Return value is "" on success
-        // or an error string we currently discard — could route to
-        // tracing later.
-        _ = agent.addCandidate(scopeId, addrString, deviceId, port).toString()
+        // into the supervisor's channel. Empty return = success; a
+        // non-empty string is an error we surface to the discovery log.
+        let err = agent.addCandidate(scopeId, addrString, deviceId, port).toString()
+        if err.isEmpty {
+            discoveryLog.debug(
+                "mDNS resolved candidate: device_id=\(deviceId, privacy: .public) addr=\(addrString, privacy: .public) scope=\(scopeId) port=\(port)"
+            )
+        } else {
+            discoveryLog.error("addCandidate rejected: \(err, privacy: .public)")
+        }
         finish()
     }
 
@@ -254,16 +294,19 @@ private let browseCallback: DNSServiceBrowseReply = {
     guard let context = context else { return }
     let me = Unmanaged<Discovery>.fromOpaque(context).takeUnretainedValue()
     guard errorCode == kDNSServiceErr_NoError else { return }
-    let isAdd = (flags & UInt32(kDNSServiceFlagsAdd)) != 0
-    // We deliberately ignore "remove" events. The supervisor reconnects
-    // on WS failure anyway; if a JetKVM is gone the next candidate try
-    // fails and we go back to Absent. Tracking removes here would just
-    // duplicate that signal.
-    guard isAdd else { return }
     let name = serviceName.flatMap { String(cString: $0) } ?? ""
-    let regtype = regtype.flatMap { String(cString: $0) } ?? ""
-    let domain = replyDomain.flatMap { String(cString: $0) } ?? ""
-    me.handleBrowseAdd(name: name, regtype: regtype, domain: domain, interfaceIndex: interfaceIndex)
+    let isAdd = (flags & UInt32(kDNSServiceFlagsAdd)) != 0
+    if isAdd {
+        let regtype = regtype.flatMap { String(cString: $0) } ?? ""
+        let domain = replyDomain.flatMap { String(cString: $0) } ?? ""
+        me.handleBrowseAdd(
+            name: name, regtype: regtype, domain: domain, interfaceIndex: interfaceIndex)
+    } else {
+        // Remove event: clear the dedup entry so a genuine re-appearance
+        // re-resolves. We don't otherwise react — the supervisor handles
+        // a vanished device via WS failure → Absent.
+        me.handleBrowseRemove(name: name)
+    }
 }
 
 private let resolveCallback: DNSServiceResolveReply = {

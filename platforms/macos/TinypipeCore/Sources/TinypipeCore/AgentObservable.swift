@@ -77,7 +77,13 @@ public final class AgentObservable {
         // visible "defaults shown" window between init and the first push.
         refresh()
         startObserver()
-        discovery.start()
+        // Start browsing unless we somehow booted straight into
+        // Authenticated (we won't, but be defensive — `refresh()` above
+        // already reconciled `stateKind`). Subsequent start/stop is
+        // driven by `refresh()` on state transitions.
+        if stateKind != .authenticated {
+            discovery.start()
+        }
     }
 
     deinit {
@@ -167,10 +173,26 @@ public final class AgentObservable {
     /// wakeups dispatched back via `DispatchQueue.main.async`).
     private func refresh() {
         let kind = handle.stateKind().toString()
-        stateKind = AgentState(rawValue: kind) ?? .unknown
+        let newKind = AgentState(rawValue: kind) ?? .unknown
+        let wasAuthenticated = (stateKind == .authenticated)
+        let isAuthenticated = (newKind == .authenticated)
+        stateKind = newKind
         deviceSerial = handle.deviceSerial().toString()
         lastMessage = handle.lastMessage().toString()
         autostartEnabled = handle.isAutostartEnabled()
+
+        // Pause mDNS browsing while connected, resume on disconnect.
+        // Once Authenticated we don't need more candidates; and the
+        // JetKVM advertises its agent service send-only, so any browse/
+        // resolve we keep running just emits queries that never get
+        // answered (they'd retransmit on mDNS backoff). Edge-triggered
+        // on the Authenticated boundary so we don't churn start/cancel
+        // on unrelated state-field updates.
+        if isAuthenticated && !wasAuthenticated {
+            discovery.cancel()
+        } else if !isAuthenticated && wasAuthenticated {
+            discovery.start()
+        }
     }
 
     /// Spawn the background thread that blocks on `waitForState` and
