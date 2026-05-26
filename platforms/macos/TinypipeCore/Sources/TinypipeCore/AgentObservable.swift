@@ -33,7 +33,7 @@ public enum AgentState: String, CaseIterable, Sendable {
 @MainActor
 @Observable
 public final class AgentObservable {
-    @ObservationIgnored private let handle: AgentHandle = .init()
+    @ObservationIgnored private let handle: AgentHandle
     @ObservationIgnored private var observerThread: Thread?
 
     public private(set) var stateKind: AgentState = .absent
@@ -41,7 +41,32 @@ public final class AgentObservable {
     public private(set) var lastMessage: String = ""
     public private(set) var autostartEnabled: Bool = false
 
+    /// UserDefaults key for the Settings → Advanced "Enable debug logs"
+    /// toggle. `Bool` (missing key == `false`). Exposed publicly so
+    /// `SettingsWindow` can read/write the same key without duplicating
+    /// the string literal.
+    public static let userDefaultsDebugLogsKey = "app.tinypipe.debugLogsEnabled"
+
+    /// EnvFilter spec applied when the debug-logs toggle is on. Kept as
+    /// a constant so the UI and the install-time bootstrap can't drift.
+    public static let debugLogFilterSpec = "tinypipe_core=debug,tinypipe_macos_ffi=debug"
+
+    /// EnvFilter spec applied when the debug-logs toggle goes off
+    /// mid-session — needed so the live filter actually drops back
+    /// from debug to info. Must match Rust's `logger::DEFAULT_FILTER`.
+    /// (At app boot, "off" means "empty spec → let `RUST_LOG` win";
+    /// only mid-session toggling needs an explicit info spec.)
+    public static let infoLogFilterSpec = "tinypipe_core=info,tinypipe_macos_ffi=info"
+
     public init() {
+        // Resolve the persisted "debug logs?" choice BEFORE building the
+        // AgentHandle: `AgentHandle.init` runs `logger::install` (the
+        // one-shot subscriber setup) and then immediately `Agent::start()`,
+        // whose supervisor begins logging right away. Passing the spec in
+        // up front lets the very first event come out at the right level
+        // — without this, anything emitted between Agent::start and a
+        // follow-up `setLogFilter` call would leak at the default.
+        self.handle = AgentHandle(Self.initialLogFilterSpec())
         // Initial snapshot before the observer parks so there's never a
         // visible "defaults shown" window between init and the first push.
         refresh()
@@ -103,6 +128,26 @@ public final class AgentObservable {
         let err = handle.setAutostart(enabled).toString()
         refresh()
         return err.isEmpty ? nil : err
+    }
+
+    /// Apply a new `tracing` EnvFilter spec immediately. Returns `nil`
+    /// on success or an error message if the spec doesn't parse. Does
+    /// **not** persist — the caller (typically Settings UI) writes to
+    /// `UserDefaults` itself after a successful apply.
+    @discardableResult
+    public func setLogFilter(_ spec: String) -> String? {
+        let err = handle.setLogFilter(spec).toString()
+        return err.isEmpty ? nil : err
+    }
+
+    /// Spec to hand to `AgentHandle.init` at app launch. Returns the
+    /// debug spec when the "Enable debug logs" toggle is on, or the
+    /// empty string when it's off / unset — empty makes Rust fall back
+    /// to `RUST_LOG` (dev shell escape hatch) or the built-in default.
+    private static func initialLogFilterSpec() -> String {
+        UserDefaults.standard.bool(forKey: userDefaultsDebugLogsKey)
+            ? debugLogFilterSpec
+            : ""
     }
 
     // MARK: - Internal

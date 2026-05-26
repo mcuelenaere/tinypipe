@@ -49,7 +49,7 @@ mod ffi {
         type AgentHandle;
 
         #[swift_bridge(init)]
-        fn new() -> AgentHandle;
+        fn new(initial_log_filter: &str) -> AgentHandle;
 
         #[swift_bridge(swift_name = "stateKind")]
         fn state_kind(&self) -> String;
@@ -72,6 +72,9 @@ mod ffi {
         #[swift_bridge(swift_name = "isAutostartEnabled")]
         fn is_autostart_enabled(&self) -> bool;
 
+        #[swift_bridge(swift_name = "setLogFilter")]
+        fn set_log_filter(&self, spec: &str) -> String;
+
         #[swift_bridge(swift_name = "stateVersion")]
         fn state_version(&self) -> u64;
 
@@ -93,11 +96,15 @@ pub struct AgentHandle {
 }
 
 impl AgentHandle {
-    pub fn new() -> AgentHandle {
+    /// `initial_log_filter` is the EnvFilter spec Swift wants the
+    /// subscriber installed with — typically the user's persisted UI
+    /// selection. Empty string = "no override", which falls back to
+    /// `RUST_LOG` or the built-in default. See [`logger::install`].
+    pub fn new(initial_log_filter: &str) -> AgentHandle {
         // Route tracing → os_log BEFORE `Agent::start()` runs its own
         // `try_init` on a stderr fmt subscriber (which would otherwise
         // win the race + black-hole logs in the LSUIElement app).
-        logger::install();
+        logger::install(initial_log_filter);
         AgentHandle {
             inner: Some(Agent::start()),
         }
@@ -154,6 +161,22 @@ impl AgentHandle {
             .unwrap_or(false)
     }
 
+    /// Swap the live `tracing` filter for the spec string. Empty string
+    /// on success, error message on parse failure. Used by Swift's
+    /// Settings → Logging UI to flip verbosity at runtime without
+    /// restarting the agent.
+    ///
+    /// `&self` is unused (the filter handle lives in a `OnceLock`),
+    /// but bridging through `AgentHandle` keeps the Swift call site
+    /// consistent with every other action.
+    pub fn set_log_filter(&self, spec: &str) -> String {
+        let _ = &self.inner; // tie to handle lifetime for API consistency
+        match logger::set_filter(spec) {
+            Ok(()) => String::new(),
+            Err(e) => e,
+        }
+    }
+
     /// Current state version. Pass the result to `wait_for_state` to block
     /// until the next mutation; pair it with an initial snapshot so the
     /// observer can't miss an update that fires between read + park.
@@ -188,6 +211,6 @@ impl AgentHandle {
 
 impl Default for AgentHandle {
     fn default() -> Self {
-        Self::new()
+        Self::new("")
     }
 }

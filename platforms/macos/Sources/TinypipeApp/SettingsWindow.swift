@@ -1,7 +1,7 @@
 //
 //  SettingsWindow.swift
 //  Small pane for v1 preferences: autostart toggle, device info, forget-token
-//  button. Future versions can add log-filter selection, theme, etc.
+//  button, and a debug-logs toggle under Advanced.
 //
 
 import SwiftUI
@@ -12,6 +12,11 @@ struct SettingsWindow: View {
 
     @State private var autostartLocal: Bool = false
     @State private var errorMessage: String? = nil
+
+    /// Local mirror of the persisted "Enable debug logs" toggle, hydrated
+    /// in `onAppear` from `UserDefaults` so the checkbox matches whatever
+    /// `AgentObservable.init` already pushed to Rust at app launch.
+    @State private var debugLogsEnabled: Bool = false
 
     var body: some View {
         Form {
@@ -49,6 +54,11 @@ struct SettingsWindow: View {
                 .disabled(agent.stateKind == .absent)
             }
 
+            Section("Advanced settings") {
+                Toggle("Enable debug logs", isOn: $debugLogsEnabled)
+                    .onChange(of: debugLogsEnabled) { _, _ in applyDebugLogs() }
+            }
+
             if let error = errorMessage {
                 Section {
                     Text(error)
@@ -59,14 +69,41 @@ struct SettingsWindow: View {
         }
         .formStyle(.grouped)
         .padding(8)
-        .frame(width: 460, height: 360)
+        .frame(width: 460, height: 380)
         .onAppear {
             autostartLocal = agent.autostartEnabled
+            debugLogsEnabled = UserDefaults.standard.bool(
+                forKey: AgentObservable.userDefaultsDebugLogsKey)
         }
         // Keep the local toggle in sync if the agent's view of autostart
         // changes externally (e.g. via the smoke CLI).
         .onChange(of: agent.autostartEnabled) { _, newValue in
             autostartLocal = newValue
         }
+    }
+
+    /// Apply the checkbox state: push the matching EnvFilter spec to Rust
+    /// (debug when on, info when off) so the change takes effect
+    /// immediately, then persist the bool to `UserDefaults`. Surfaces
+    /// any parse failure in `errorMessage` without touching the saved
+    /// value.
+    ///
+    /// Note: the toggle-off spec is the explicit info spec, not the
+    /// empty string, so toggling off mid-session actually drops the
+    /// live filter back from debug. At app boot the empty-spec branch
+    /// (in `AgentObservable.init`) still defers to `RUST_LOG` /
+    /// `DEFAULT_FILTER`.
+    private func applyDebugLogs() {
+        let spec =
+            debugLogsEnabled
+            ? AgentObservable.debugLogFilterSpec
+            : AgentObservable.infoLogFilterSpec
+        if let err = agent.setLogFilter(spec) {
+            errorMessage = err
+            return
+        }
+        errorMessage = nil
+        UserDefaults.standard.set(
+            debugLogsEnabled, forKey: AgentObservable.userDefaultsDebugLogsKey)
     }
 }
