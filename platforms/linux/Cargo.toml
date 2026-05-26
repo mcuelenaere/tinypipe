@@ -16,6 +16,17 @@ tinypipe-core = { path = "../../crates/tinypipe-core" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
+# In-process pure-Rust mDNS browser for the `_jetkvm-agent._tcp.local`
+# service. Opens its own UDP 5353 socket rather than going through
+# Avahi — keeps the dependency story simple (no avahi-daemon required)
+# at the cost of duplicating multicast subscribes. Linux's firewall
+# story is permissive enough that we don't need the system mDNS the
+# way macOS does.
+mdns-sd = "0.20"
+# Just `mpsc::{Sender,Receiver}<Candidate>` for handing browsed
+# results to `tinypipe_core::Agent::start_with`. Tinypipe-core already
+# pulls in the full tokio crate; `sync` is the minimum we need here.
+tokio = { version = "1", default-features = false, features = ["sync"] }
 
 # GTK4 + tray-icon link against system libraries (gtk4, glib, libayatana-
 # appindicator3), so they only build on Linux hosts. Gated to keep the

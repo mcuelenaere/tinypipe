@@ -27,7 +27,9 @@ use tray_icon::{
     TrayIcon, TrayIconBuilder,
 };
 
-use tinypipe_core::{Agent, AgentStateKind, AgentStateView};
+use tinypipe_core::{Agent, AgentStateKind, AgentStateView, KeyringStore};
+
+use crate::discovery;
 
 const APP_ID: &str = "app.tinypipe";
 
@@ -73,9 +75,18 @@ struct AppState {
 }
 
 fn setup(app: &Application) -> Result<()> {
-    // Start the Rust agent. The Agent owns its worker thread; we poll its
-    // state from the GLib timer.
-    let agent = Rc::new(Agent::start());
+    // Start the in-process mDNS browser FIRST so the receiver is ready
+    // by the time the supervisor starts pulling from it. Browser runs
+    // on its own thread; pushes Candidates into the channel below.
+    let candidates_rx = discovery::start_browser();
+    // Start the Rust agent. The Agent owns its worker thread; we poll
+    // its state from the GLib timer. `Agent::start_with` takes the
+    // receiver — without this the supervisor would sit in Absent
+    // forever (no internal discovery in tinypipe-core anymore).
+    let agent = Rc::new(Agent::start_with(
+        Box::new(KeyringStore::new()),
+        Some(candidates_rx),
+    ));
     info!("agent started");
 
     // Build the menu. The tray-icon crate wants ownership; we keep the
