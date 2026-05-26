@@ -15,8 +15,6 @@ thiserror = "1"
 clipboard-rs = "0.3"
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 auto-launch = "0.5"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 data-encoding = "2"
 # Async runtime for discovery / transport. `full` is overkill in unit tests
 # but the binaries pull it in regardless, so we don't bother slimming.
@@ -31,15 +29,11 @@ rustls-pki-types = "1"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 http = "1"
-# Cross-platform IPv6 multicast UDP setup for the discovery beacon
-# listener (joining ff02::1 per interface, enabling IPV6_V6ONLY etc.).
-# Wraps the per-OS setsockopt boilerplate.
-socket2 = "0.6"
 
-# libc::if_nametoindex + if_nameindex — interface index resolution and
-# enumeration. Used by the beacon listener (to enumerate which interfaces
-# to join the ff02::1 multicast group on) and by `scope_id_for` (turns an
-# interface name into the scope id for outbound TCP connects).
+# libc::if_nametoindex / if_indextoname — interface index ↔ name
+# conversion used by `scope_id_for` (so we can build a zoned
+# `SocketAddrV6` for the outbound TCP connect to the JetKVM's link-local
+# IPv6 address) and by log lines.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

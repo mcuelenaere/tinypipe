@@ -53,7 +53,7 @@ use tinypipe_protocol::{decode_token, TokenError, TOKEN_LEN};
 use crate::autostart;
 use crate::clip_v1::ClipDriver;
 use crate::clipboard::ClipboardBridge;
-use crate::discovery::{self, Candidate};
+use crate::discovery::Candidate;
 use crate::secrets::{
     KeyringStore, TokenStore, TokenStoreError, DEFAULT_SERVICE, PENDING_SERIAL_PLACEHOLDER,
 };
@@ -235,8 +235,13 @@ pub struct Agent {
 }
 
 impl Agent {
-    /// Start a new agent on a fresh tokio runtime + the OS keyring, using
-    /// the real IPv6 beacon listener for discovery.
+    /// Start a new agent on a fresh tokio runtime + the OS keyring.
+    ///
+    /// Without a caller-supplied [`Candidate`] receiver the supervisor
+    /// will sit in `Absent` until candidates arrive through some other
+    /// path — see [`Agent::start_with`]. Per-platform discovery backends
+    /// (Swift `NWBrowser` on macOS, Rust `mdns-sd` on Linux, WinRT on
+    /// Windows) push candidates into the agent via their own routes.
     pub fn start() -> Self {
         Self::start_with(Box::new(KeyringStore::with_service(DEFAULT_SERVICE)), None)
     }
@@ -244,9 +249,10 @@ impl Agent {
     /// Like [`Agent::start`] but with caller-provided token store and
     /// optional pre-built candidate receiver. Tests and the `smoke`
     /// example's `--target` flag pass `Some(rx)` with one or more
-    /// pre-loaded [`Candidate`]s to skip the real UDP beacon listener;
-    /// `None` triggers the production
-    /// [`discovery::start_beacon_listener`] path.
+    /// pre-loaded [`Candidate`]s; `None` means "no discovery wired up
+    /// at construction time" — the supervisor will sit waiting until
+    /// candidates arrive (e.g. from the macOS Swift NWBrowser via the
+    /// FFI's `add_candidate` route).
     pub fn start_with(
         token_store: Box<dyn TokenStore + Send + Sync>,
         beacon_rx: Option<mpsc::Receiver<Candidate>>,
@@ -268,10 +274,15 @@ impl Agent {
         let token_for_supervisor = Arc::clone(&token_store);
         let shutdown_for_supervisor = Arc::clone(&shutdown_flag);
         runtime.spawn(async move {
-            // The beacon listener needs a tokio context (it spawns its own
-            // task), so create it inside the runtime if the caller didn't
-            // supply one.
-            let beacon_rx = beacon_rx.unwrap_or_else(discovery::start_beacon_listener);
+            // When the caller didn't supply a candidate channel we
+            // fabricate a never-yielding one. The supervisor will sit
+            // in Absent until something else (FFI `add_candidate` on
+            // macOS, an upcoming Rust mDNS backend on Linux/Windows)
+            // wires a real source.
+            let beacon_rx = beacon_rx.unwrap_or_else(|| {
+                let (_tx, rx) = mpsc::channel::<Candidate>(1);
+                rx
+            });
             supervisor_loop(
                 hub_for_supervisor,
                 token_for_supervisor,

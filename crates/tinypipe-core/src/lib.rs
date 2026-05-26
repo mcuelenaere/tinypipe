@@ -28,7 +28,6 @@ pub use clipboard::{
     MIME_TEXT_PLAIN, MIME_URI_LIST,
 };
 pub use discovery::{
-    if_indextoname, scope_id_for, start_beacon_listener, BeaconPayload, Candidate, DiscoveryError,
-    BEACON_MULTICAST, BEACON_PORT,
+    if_indextoname, is_usb_link_local, scope_id_for, Candidate, DiscoveryError,
 };
 pub use secrets::{KeyringStore, TokenStore, TokenStoreError};
