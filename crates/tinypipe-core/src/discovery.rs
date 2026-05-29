@@ -1,7 +1,7 @@
 //! Discovery primitives shared across platform backends.
 //!
-//! See [`docs/AGENT_PROTOCOL.md`](../../../docs/AGENT_PROTOCOL.md)'s
-//! "Discovery" section for the authoritative spec.
+//! See [`tinypipe-protocol/docs/discovery.md`](../../../tinypipe-protocol/docs/discovery.md)
+//! for the authoritative spec.
 //!
 //! ## How discovery works
 //!

@@ -24,6 +24,15 @@ package jetkvm.agent.v1;
 // HTTP Content-Encoding registry. v1 ships exactly these two values; future
 // versions add new enum values without removing or repurposing existing
 // ones.
+//
+// Per-representation policy: the sender picks per representation. Typical
+// heuristic — deflate text/* ≥ 256 bytes; leave images and other
+// already-compressed bytes uncompressed.
+//
+// Forward compat: a ClipboardResponseV1 whose `compression` is an unknown
+// numeric value (proto3 surfaces these as numerics) MUST be treated as
+// STATUS_ERROR for that representation. Other representations in the same
+// exchange are unaffected.
 enum Compression {
   COMPRESSION_UNSPECIFIED = 0;  // proto3 default; never sent on the wire
   COMPRESSION_NONE        = 1;  // identity / passthrough
@@ -49,32 +58,54 @@ message Envelope {
   }
 }
 
-// Hello is the first envelope each side sends after the WS upgrade. Until
-// the peer's Hello is parsed, the sender MUST NOT use any compression the
-// peer did not advertise, and MUST NOT send messages gated by a feature
-// the peer did not advertise.
+// Hello announces what compression algorithms the sender can DECODE and
+// which features it supports. The handshake is client-initiated: the JetKVM
+// client (web UI on the WebRTC `host_bridge`, or a native client) sends its
+// Hello first; the agent replies on the same WS. The agent MUST NOT send
+// Hello on WS-open — the WS sits idle until a client engages.
+//
+// The agent MUST reply to EVERY inbound Hello on a WS with its own Hello.
+// The relay forwards bytes verbatim and never tells the agent when a client
+// connects or disconnects, so subsequent Hellos on a single WS may come
+// from a brand-new client whose view of the agent's capabilities is still
+// empty; the agent has no way to distinguish "duplicate Hello from the same
+// client" from "first Hello from a new client".
+//
+// Either side MAY send ClipboardOfferV1 immediately after sending its own
+// Hello — receiving the peer's Hello is required only for picking
+// compressions and gating feature-specific messages. Until the peer's Hello
+// is parsed, the sender MUST NOT use any compression the peer did not
+// advertise, and MUST NOT send messages gated by a feature the peer did not
+// advertise.
 message Hello {
-  uint32              protocol_version   = 1;  // = 1 in v1
-  repeated Compression compressions       = 2;  // sender can DECODE these
-  repeated Feature     supported_features = 3;
+  uint32              protocol_version   = 1;  // = 1 in v1; same value as Envelope.version (carried redundantly so a v2 endpoint can negotiate down)
+  repeated Compression compressions       = 2;  // sender can DECODE these. MUST include COMPRESSION_NONE; SHOULD include COMPRESSION_DEFLATE
+  repeated Feature     supported_features = 3;  // v1 endpoints MUST include FEATURE_CLIPBOARD_WRITE_V1
 }
 
 // ClipboardOfferV1 announces one clipboard event (one user copy) and lists
 // all available representations. A new offer implicitly invalidates any
-// outstanding earlier offer from the same sender on this connection.
+// outstanding earlier offer from the same sender on this connection;
+// receivers MUST track the latest offer_id they've seen and discard any
+// Response that arrives for an older one.
 //
 // Inline policy: a sender SHOULD inline a Format (via InlineData) when the
 // post-compression byte count is ≤ 64 KiB. Larger representations advertise
-// only size_hint; the peer fetches them with ClipboardRequestV1.
+// only size_hint; the peer fetches them with ClipboardRequestV1. Senders
+// SHOULD also include at least one inlined preview when a useful one fits —
+// typically a small text/plain — even when richer formats are also offered.
+// Receivers MUST handle both inline and fetch shapes; there is no
+// protocol-mandated threshold.
 message ClipboardOfferV1 {
-  uint32          offer_id = 1;  // monotonic per sender; starts at 1
+  uint32          offer_id = 1;  // monotonic per sender per WS connection; starts at 1
   repeated Format formats  = 2;  // ≥ 1
 
   message Format {
     // Wire MIME (e.g. "text/plain;charset=utf-8", "text/html", "image/png").
     // Senders MUST normalize to a MIME the Web Clipboard API accepts:
     // mandatory (text/plain, text/html, image/png), optional (text/uri-list,
-    // image/svg+xml), or "web "-prefixed custom MIMEs.
+    // image/svg+xml), or "web "-prefixed custom MIMEs. Per-platform mapping
+    // tables live in docs/mime.md.
     string mime = 1;
 
     oneof body {
@@ -83,6 +114,9 @@ message ClipboardOfferV1 {
     }
   }
 
+  // An InlineData with compression = COMPRESSION_NONE and data = "" is a
+  // present-but-empty clipboard, distinct from "this format was not
+  // advertised at all."
   message InlineData {
     Compression compression = 1;
     bytes       data        = 2;  // bytes encoded per `compression`
@@ -91,6 +125,8 @@ message ClipboardOfferV1 {
 
 // ClipboardRequestV1 pulls one representation of a previously-announced
 // offer. MUST NOT be sent for a representation that was already inlined.
+// Receivers MAY issue multiple requests against the same offer_id, one per
+// non-inline mime they want.
 message ClipboardRequestV1 {
   uint32 offer_id = 1;
   string mime     = 2;
@@ -111,8 +147,8 @@ message ClipboardResponseV1 {
 
   enum Status {
     STATUS_UNSPECIFIED = 0;  // proto3 default; never sent on the wire
-    STATUS_OK          = 1;
-    STATUS_UNAVAILABLE = 2;  // offer expired / format gone
+    STATUS_OK          = 1;  // compression and data fields are populated
+    STATUS_UNAVAILABLE = 2;  // offer expired / format gone — the expected outcome when a newer offer_id has superseded this one
     STATUS_TOO_LARGE   = 3;  // payload would exceed relay's 8 MiB frame cap
     STATUS_ERROR       = 4;  // sender-side failure (opaque)
   }
