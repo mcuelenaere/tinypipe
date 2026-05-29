@@ -5,7 +5,7 @@
 //! - "Deflate" on the wire means raw RFC 1951 (no zlib header, no gzip
 //!   trailer). `flate2`'s `DeflateEncoder` / `DeflateDecoder` already produce
 //!   that format — `ZlibEncoder` would not.
-//! - Inflated output is hard-capped at [`MAX_INFLATED_BYTES`] (8 MiB,
+//! - Inflated output is hard-capped at [`MAX_INFLATED_BYTES`] (64 KiB,
 //!   matching the relay's per-frame cap) to defend against zip-bomb-style
 //!   payloads. Callers that want a tighter cap pass it via
 //!   [`inflate_with_cap`].
@@ -15,9 +15,9 @@ use std::io::{Read, Write};
 use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression as Flate2Compression};
 use thiserror::Error;
 
-/// Hard ceiling for inflated bytes — matches the relay's 8 MiB WS frame cap.
+/// Hard ceiling for inflated bytes — matches the relay's 64 KiB WS frame cap.
 /// Inflated payloads larger than this fail with [`CompressionError::TooLarge`].
-pub const MAX_INFLATED_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_INFLATED_BYTES: usize = 64 * 1024;
 
 #[derive(Error, Debug)]
 pub enum CompressionError {
@@ -45,7 +45,7 @@ pub fn inflate(encoded: &[u8]) -> Result<Vec<u8>, CompressionError> {
 }
 
 /// Raw-deflate decode with a caller-supplied cap. Use this when the consumer
-/// has its own size budget (e.g. `ClipboardOfferV1` inline limit of 64 KiB).
+/// has its own size budget (e.g. `ClipboardOfferV1` inline limit of 32 KiB).
 pub fn inflate_with_cap(encoded: &[u8], cap: usize) -> Result<Vec<u8>, CompressionError> {
     let mut dec = DeflateDecoder::new(encoded);
     let mut out = Vec::new();

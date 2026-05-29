@@ -90,12 +90,14 @@ message Hello {
 // Response that arrives for an older one.
 //
 // Inline policy: a sender SHOULD inline a Format (via InlineData) when the
-// post-compression byte count is ≤ 64 KiB. Larger representations advertise
-// only size_hint; the peer fetches them with ClipboardRequestV1. Senders
-// SHOULD also include at least one inlined preview when a useful one fits —
-// typically a small text/plain — even when richer formats are also offered.
-// Receivers MUST handle both inline and fetch shapes; there is no
-// protocol-mandated threshold.
+// post-compression byte count is ≤ 32 KiB. Larger representations advertise
+// only size_hint; the peer fetches them with ClipboardRequestV1. 32 KiB is
+// half the 64 KiB frame cap, leaving headroom for protobuf envelope overhead
+// and a second small format in the same offer. Senders SHOULD also include
+// at least one inlined preview when a useful one fits — typically a small
+// text/plain — even when richer formats are also offered. Receivers MUST
+// handle both inline and fetch shapes; there is no protocol-mandated
+// threshold.
 message ClipboardOfferV1 {
   uint32          offer_id = 1;  // monotonic per sender per WS connection; starts at 1
   repeated Format formats  = 2;  // ≥ 1
@@ -136,8 +138,10 @@ message ClipboardRequestV1 {
 // can't be honored, status is non-OK and compression/data are absent.
 //
 // Senders MUST NOT produce a response whose serialized size would exceed
-// the relay's 8 MiB WS frame cap — for oversized representations the sender
-// returns status = STATUS_TOO_LARGE without data instead.
+// the relay's 64 KiB WS frame cap — for oversized representations the
+// sender returns status = STATUS_TOO_LARGE without data instead.
+// (Application-layer fragmentation across multiple Envelopes is not yet
+// specified.)
 message ClipboardResponseV1 {
   uint32      offer_id    = 1;
   string      mime        = 2;
@@ -149,7 +153,7 @@ message ClipboardResponseV1 {
     STATUS_UNSPECIFIED = 0;  // proto3 default; never sent on the wire
     STATUS_OK          = 1;  // compression and data fields are populated
     STATUS_UNAVAILABLE = 2;  // offer expired / format gone — the expected outcome when a newer offer_id has superseded this one
-    STATUS_TOO_LARGE   = 3;  // payload would exceed relay's 8 MiB frame cap
+    STATUS_TOO_LARGE   = 3;  // payload would exceed relay's 64 KiB frame cap
     STATUS_ERROR       = 4;  // sender-side failure (opaque)
   }
 }

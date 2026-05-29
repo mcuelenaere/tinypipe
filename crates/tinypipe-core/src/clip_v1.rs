@@ -6,7 +6,7 @@
 //! Each user copy is announced once via `ClipboardOfferV1`, listing every
 //! representation. For each `Format`:
 //!
-//! - **Inline** (`InlineData`): post-compression bytes ≤ 64 KiB; the peer
+//! - **Inline** (`InlineData`): post-compression bytes ≤ 32 KiB; the peer
 //!   gets the payload up front and doesn't need to ask.
 //! - **Out-of-band**: a `size_hint` only; the peer follows up with
 //!   `ClipboardRequestV1 { offer_id, mime }` and the sender replies with
@@ -19,7 +19,7 @@
 //!
 //! - **Outbound**: the OS clipboard watcher ticks → we snapshot via
 //!   [`ClipboardBridge::read_representations`] → wrap in a new
-//!   `ClipboardOfferV1` (inline if compressed ≤ 64 KiB) → send Envelope.
+//!   `ClipboardOfferV1` (inline if compressed ≤ 32 KiB) → send Envelope.
 //!   When the peer requests an out-of-band representation we re-snapshot
 //!   the same MIME and reply (or reply STATUS_TOO_LARGE / STATUS_UNAVAILABLE).
 //! - **Inbound**: on `ClipboardOfferV1` we for-each format in
@@ -54,16 +54,18 @@ use crate::transport::{PeerCapabilities, TransportError};
 
 /// Inline-vs-fetch threshold: representations whose post-compression byte
 /// count is at or below this go inline. Above goes via `size_hint` +
-/// ClipboardRequestV1. Matches the spec recommendation.
-pub const INLINE_THRESHOLD_BYTES: usize = 64 * 1024;
+/// ClipboardRequestV1. Matches the spec recommendation (half the 64 KiB
+/// frame cap, leaving room for protobuf envelope overhead and a second
+/// small format in the same offer).
+pub const INLINE_THRESHOLD_BYTES: usize = 32 * 1024;
 
 /// Minimum uncompressed size at which we apply DEFLATE for `text/*`. Below
 /// this, the deflate overhead outweighs the savings.
 const TEXT_DEFLATE_MIN_BYTES: usize = 256;
 
 /// Hard cap on a single representation's inflated size, also matches the
-/// relay's per-WS-frame ceiling.
-const MAX_INFLATED_BYTES: usize = 8 * 1024 * 1024;
+/// relay's per-WS-frame ceiling (64 KiB).
+const MAX_INFLATED_BYTES: usize = 64 * 1024;
 
 #[derive(Error, Debug)]
 pub enum ClipV1Error {

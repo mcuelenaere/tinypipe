@@ -6,7 +6,7 @@ This document covers everything about the wire that isn't a per-message rule (th
 
 - **Each WebSocket binary frame** carries one serialized `Envelope` (proto3, package `jetkvm.agent.v1`).
 - The WebSocket itself lives between agent and JetKVM (over TLS on CDC-NCM); a separate WebRTC data channel labelled `host_bridge` carries the same bytes between JetKVM and the JetKVM client. The relay copies bytes verbatim between the two transports, so the protocol is end-to-end between agent and client.
-- **Frame size cap: 8 MiB.** The relay closes the WS with code `1009 Message Too Big` on any oversize frame. Endpoints SHOULD self-enforce well below this cap; an offer with too much inline data is misbehaviour the relay can't gracefully report through the application layer. For response-side overflow, the sender returns `STATUS_TOO_LARGE` instead of attempting the oversize frame.
+- **Frame size cap: 64 KiB (65 536 bytes).** The relay forwards each WS frame as exactly one WebRTC `host_bridge` data-channel send, and browsers negotiate an SCTP `max-message-size` of 256 KiB (Chromium) at best — 64 KiB is the RFC 8841 universal default every conformant peer accepts. The relay closes the WS with code `1009 Message Too Big` on any oversize frame. Endpoints SHOULD self-enforce well below this cap; an offer with too much inline data is misbehaviour the relay can't gracefully report through the application layer. For response-side overflow, the sender returns `STATUS_TOO_LARGE` instead of attempting the oversize frame. Application-layer fragmentation (splitting a representation larger than the cap across multiple Envelopes) is not yet specified — payloads that don't fit in one frame are simply reported as `STATUS_TOO_LARGE`.
 
 ## Connection lifecycle
 
@@ -35,7 +35,7 @@ Standard WebSocket close codes:
 | Code   | Meaning                                                                |
 | ------ | ---------------------------------------------------------------------- |
 | `1002` | Protocol error — receiver rejected an `Envelope` whose `version` ≠ `1` |
-| `1009` | Message Too Big — relay observed a frame > 8 MiB                       |
+| `1009` | Message Too Big — relay observed a frame > 64 KiB                      |
 | `1011` | Going away — agent superseded by another agent on the same device     |
 
 Application-defined close codes the relay may emit:

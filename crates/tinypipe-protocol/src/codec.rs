@@ -5,9 +5,9 @@
 //!   with [`CodecError::UnsupportedVersion`].
 //! - Every envelope MUST carry exactly one of the `message` oneof variants.
 //!   A missing variant fails with [`CodecError::EmptyOneof`].
-//! - The relay enforces a hard 8 MiB cap per WS frame; we don't duplicate
-//!   that here (it'd reject valid frames smaller than 8 MiB minus protobuf
-//!   overhead) — callers cap raw bytes at the WebSocket layer.
+//! - The relay enforces a hard 64 KiB cap per WS frame; we don't duplicate
+//!   that here — callers cap raw bytes (or the surrounding payload, which
+//!   accounts for protobuf envelope overhead) at the WebSocket layer.
 
 use prost::Message;
 use thiserror::Error;

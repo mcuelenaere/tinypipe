@@ -8,7 +8,7 @@
 //! - [`codec`] — thin `Envelope::encode` / `decode_envelope` helpers around
 //!   `prost::Message`.
 //! - [`compression`] — raw RFC 1951 deflate with a configurable decode cap
-//!   (defaults to the relay's 8 MiB hard limit).
+//!   (defaults to the relay's 64 KiB hard limit).
 //! - [`mime`] — W3C Async Clipboard API MIME allow-list (`text/plain[;…]`,
 //!   `text/html`, `image/png`, `text/uri-list`, `image/svg+xml`, `web …`).
 //! - [`token`] — 256-bit base32 pairing token codec, hyphen-tolerant.

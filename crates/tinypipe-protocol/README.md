@@ -34,7 +34,7 @@ The protocol is spoken between a **host-side clipboard agent** (running on the O
 | Concern                                                       | Where                                                                    |
 | ------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | Byte layout, per-message/field/enum semantics                 | [proto/agent.proto](proto/agent.proto) (as proto comments)               |
-| WS framing, 8 MiB cap, lifecycle, close codes, versioning     | [docs/transport.md](docs/transport.md)                                   |
+| WS framing, 64 KiB cap, lifecycle, close codes, versioning    | [docs/transport.md](docs/transport.md)                                   |
 | mDNS service definition, browse pattern, caching, scoping     | [docs/discovery.md](docs/discovery.md)                                   |
 | Native-clipboard → wire MIME normalization (agent-side)       | [docs/mime.md](docs/mime.md)                                             |
 
