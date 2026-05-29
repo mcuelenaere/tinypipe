@@ -1,9 +1,8 @@
 # tinypipe — macOS app
 
-SwiftUI menu-bar app driven by the Rust `tinypipe-core` agent. The app lives
-in a real Xcode project; the Rust side is exposed as a self-contained Swift
-Package produced by [swift-bridge](https://github.com/chinedufn/swift-bridge)'s
-`create_package` helper.
+SwiftUI menu-bar app driven by the Rust `tinypipe-core` agent. The app lives in a real Xcode project; the Rust side is exposed as a self-contained Swift Package produced by [swift-bridge](https://github.com/chinedufn/swift-bridge)'s `create_package` helper.
+
+> Wire protocol, discovery (mDNS via Apple's `mDNSResponder`), and transport details live in the [tinypipe-protocol crate](../../crates/tinypipe-protocol/). This README covers macOS-specific build and quirks only.
 
 ## Prerequisites
 
@@ -42,31 +41,10 @@ icon — `LSUIElement=true` in the auto-generated Info.plist). Click it to
 see the connection state; choose **Pair…** to enter the JetKVM pairing
 token.
 
-## How the agent talks to the JetKVM
+## First-connect macOS prompts
 
-The JetKVM exposes itself to the host as **USB CDC-NCM** — a virtual
-Ethernet interface that macOS auto-configures with an IPv6 link-local
-address (`fe80::02xx:xxff:fexx:xxxx`). No IPv4, no DHCP, no mDNS. The
-relay listens on **TLS port 7782** at that address, only on the USB
-interface. On first connect macOS may pop a "Trust this network interface"
-prompt — accept it; the interface is point-to-point and has no upstream.
-
-The agent listens on UDP `[::]:7783`, joined to the IPv6 all-nodes
-multicast group `ff02::1` on every plausible host interface. JetKVM
-broadcasts a tiny JSON beacon (`{product, device_id, protocol_version,
-tcp_port}`) every few seconds; the listener picks the first one up,
-extracts the source link-local + interface, and connects to the
-advertised `tcp_port` via TLS WebSocket on `/agent` with the paired
-token in `Authorization: Bearer …`. TLS verification is disabled
-because USB is point-to-point — the token is the authenticator.
-
-No `ndp -an` shell-out, no neighbor-cache priming, no `/info` probe —
-all of that has been replaced by the beacon listener, which is
-cross-platform and reacts instantly to a freshly-plugged JetKVM
-(sub-second instead of a 5 s discovery cycle).
-
-The HID interface from the v1 PoC is gone; no hidapi, no udev rule, no
-`Usage Page 0xFF54`.
+- **"Trust this network interface"** — accept it the first time a JetKVM is plugged in. The CDC-NCM virtual NIC is point-to-point and has no upstream; trusting it is safe.
+- **Local Network access prompt** — accept it. mDNS discovery goes through the system `mDNSResponder`, and macOS gates that behind the Local Network privacy prompt on first use. (The Info.plist's `NSLocalNetworkUsageDescription` provides the explanation string.)
 
 ## Layout
 
