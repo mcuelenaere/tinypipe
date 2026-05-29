@@ -456,30 +456,42 @@ async fn supervisor_loop(
             None => return,
         };
 
-        // 2. Promote pending-placeholder token if any, then look up the token
-        //    for this device_id.
-        promote_pending_token(token_store.as_ref(), &candidate.device_id);
-        let token = match token_store.load(&candidate.device_id) {
-            Ok(t) => t,
-            Err(TokenStoreError::NotFound(_)) => {
-                hub.update(|s| {
-                    s.kind = AgentStateKind::Pairing;
-                    s.device_serial = candidate.device_id.clone();
-                    s.last_message = None;
-                });
-                // Wait for the user to submit a token, or a few seconds, then
-                // re-enumerate (the JetKVM may have moved).
-                wait_for_token_or_timeout(&mut cmd_rx, &token_store, &hub, &candidate).await;
-                continue;
+        // 2. Promote pending-placeholder token if any, then look up the
+        //    token for this device_id. Keep the candidate in scope across
+        //    pairing retries — under mDNS the browser fires `Added` once
+        //    per service (correctly so), so we must NOT bounce back to
+        //    `next_beacon` after a pairing wait: no new Candidate would
+        //    arrive and we'd stall in Pairing indefinitely.
+        let token = 'tok: loop {
+            if shutdown.load(Ordering::Relaxed) {
+                return;
             }
-            Err(e) => {
-                warn!(error = %e, "keychain load failed; backing off");
-                hub.update(|s| {
-                    s.kind = AgentStateKind::Transient;
-                    s.last_message = Some(format!("keychain: {e}"));
-                });
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
+            promote_pending_token(token_store.as_ref(), &candidate.device_id);
+            match token_store.load(&candidate.device_id) {
+                Ok(t) => break 'tok t,
+                Err(TokenStoreError::NotFound(_)) => {
+                    hub.update(|s| {
+                        s.kind = AgentStateKind::Pairing;
+                        s.device_serial = candidate.device_id.clone();
+                        s.last_message = None;
+                    });
+                    // Block on the command channel. Returns either when a
+                    // SubmitToken has populated the keychain (next loop
+                    // iteration's load() succeeds) or after a short
+                    // timeout — in which case we just loop and wait some
+                    // more in Pairing. No re-discovery needed.
+                    wait_for_token_or_timeout(&mut cmd_rx, &token_store, &hub, &candidate).await;
+                    continue 'tok;
+                }
+                Err(e) => {
+                    warn!(error = %e, "keychain load failed; backing off");
+                    hub.update(|s| {
+                        s.kind = AgentStateKind::Transient;
+                        s.last_message = Some(format!("keychain: {e}"));
+                    });
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue 'tok;
+                }
             }
         };
 
