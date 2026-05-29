@@ -26,7 +26,7 @@ JetKVM advertises its agent endpoint via **unsolicited DNS-SD (Bonjour) mDNS ann
 | SRV port        | `7782`                                                                        |
 | AAAA records    | JetKVM-side `usb0` link-local (`fe80::<eui64-of-dev-mac>`)                    |
 | TXT             | `device_id=<id>`, `protocol_version=1`                                        |
-| Interface scope | `usb0` only — packets sent with `IPV6_MULTICAST_IF=usb0` and hop limit 1      |
+| Interface scope | `usb0` only — `IPV6_MULTICAST_IF=usb0`; hop limit 255 (RFC 6762 §11)          |
 | Send cadence    | burst of 3 (~250 ms apart) on start, then every 60 s; goodbye (TTL=0) on stop |
 | Record TTL      | 120 s — entry expires within ~2 min after an unplug even if goodbye is lost   |
 
