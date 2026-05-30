@@ -29,6 +29,8 @@ rustls-pki-types = "1"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 http = "1"
+async-compression = { version = "0.4.36", default-features = false, features = ["tokio", "deflate", "zstd", "brotli"] }
+pin-project-lite = "0.2.17"
 
 # libc::if_nametoindex / if_indextoname — interface index ↔ name
 # conversion used by `scope_id_for` (so we can build a zoned

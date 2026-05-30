@@ -46,18 +46,21 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, info, trace, warn};
+use tracing::{info, trace, warn};
 
 use tinypipe_protocol::{decode_token, TokenError, TOKEN_LEN};
 
+use tinypipe_protocol::v1::{envelope, stream_close, Envelope, Feature};
+
 use crate::autostart;
-use crate::clip_v1::ClipDriver;
+use crate::clip::{ClipDriver, StreamOpenOutcome};
 use crate::clipboard::ClipboardBridge;
 use crate::discovery::Candidate;
 use crate::secrets::{
     KeyringStore, TokenStore, TokenStoreError, DEFAULT_SERVICE, PENDING_SERIAL_PLACEHOLDER,
 };
-use crate::transport::{self, Connection, TransportError};
+use crate::stream::{Completed, Sink, StreamEngine};
+use crate::transport::{self, ConnSink, Connection, TransportError};
 
 #[derive(Error, Debug)]
 pub enum AgentError {
@@ -687,7 +690,22 @@ enum SessionExit {
     ClipboardSyncDisabled,
 }
 
+/// Bounded queue feeding the writer task. Outbound stream frames (~63 KiB
+/// each) and small control frames share it; when it fills, the per-stream
+/// sender tasks block on `send().await` — that's the streaming backpressure
+/// that keeps a multi-gigabyte transfer in constant memory.
+const OUT_QUEUE: usize = 16;
+/// Completed inbound transfers waiting to be applied to the OS clipboard.
+const COMPLETED_QUEUE: usize = 4;
+
 /// Runs an authenticated session until the WS closes or shutdown is signaled.
+///
+/// The connection is **split**: a dedicated [`writer_task`] owns the WS sink
+/// (and the keepalive ping), while this loop owns the read half plus the
+/// shared [`StreamEngine`]. Every transfer runs as its own task, so a
+/// backpressured outbound stream stalls only on the bounded `out_tx` channel —
+/// never on the reader. The loop demuxes inbound frames, drives the clipboard
+/// planner, and applies completed inbound streams to the OS clipboard.
 async fn run_session(
     mut conn: Connection,
     cmd_rx: &mut mpsc::UnboundedReceiver<AgentCommand>,
@@ -705,11 +723,10 @@ async fn run_session(
     };
 
     // Driver starts without peer capabilities. The Hello dance is
-    // client-initiated: when a client (web UI) connects on the other
-    // side of the relay, it ships its Hello over the WS; the driver's
-    // `handle_inbound` records its caps and pushes our Hello back as
-    // the reply, which this loop sends below. With no client connected
-    // the WS sits idle (only pings flow); that's fine.
+    // client-initiated: when a client connects on the other side of the
+    // relay it ships its Hello over the WS; `handle_inbound` resets state,
+    // adopts the peer's caps, and replies with our Hello.
+    // A fresh Hello later means the client reconnected — we reset again.
     let mut driver = ClipDriver::new(Arc::clone(&bridge));
     let (tick_tx, mut tick_rx) = mpsc::unbounded_channel::<()>();
     let watcher = match bridge.spawn_watcher(tick_tx) {
@@ -720,46 +737,66 @@ async fn run_session(
         }
     };
 
-    // Liveness: send an outbound ping every PING_INTERVAL and break the
-    // session if we haven't received ANY inbound frame (binary, ping,
-    // pong, …) in IDLE_TIMEOUT. The relay also pings us every 30 s (per
-    // spec); those updates count toward our liveness clock too, so we
-    // only reconnect when both directions stop talking.
-    const PING_INTERVAL: Duration = Duration::from_secs(20);
-    const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-    let mut ping = tokio::time::interval(PING_INTERVAL);
-    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ping.tick().await; // consume the immediate first tick
+    // Split the WS and stand up the streaming plumbing. `out_tx` is the writer
+    // task's inbox; the engine + this loop + each per-stream task hold clones.
+    let (sink, mut reader) = conn.split();
+    let (out_tx, out_rx) = mpsc::channel::<Envelope>(OUT_QUEUE);
+    let (completed_tx, mut completed_rx) = mpsc::channel::<Completed>(COMPLETED_QUEUE);
+    let mut engine = StreamEngine::new(out_tx.clone(), completed_tx);
+    let mut writer_handle = tokio::spawn(writer_task(sink, out_rx));
+    let mut writer_dead = false;
 
-    let exit = loop {
+    // Liveness: the writer task pings every PING_INTERVAL; here we just break
+    // the session if no inbound frame (binary, ping, pong, …) arrived within
+    // IDLE_TIMEOUT. The relay's own pings count as liveness, so we only
+    // reconnect when both directions go quiet.
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+    const IDLE_CHECK: Duration = Duration::from_secs(20);
+    let mut idle_check = tokio::time::interval(IDLE_CHECK);
+    idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    idle_check.tick().await; // consume the immediate first tick
+
+    let exit = 'session: loop {
         tokio::select! {
+            biased;
+
+            // 0. Writer task exited (a send failed / the WS broke).
+            _ = &mut writer_handle => {
+                writer_dead = true;
+                warn!("writer task exited; reconnecting");
+                break 'session SessionExit::Reconnect;
+            }
+
             // 1. Inbound WS frame.
-            frame = conn.next_envelope() => {
+            frame = reader.next_envelope() => {
                 match frame {
-                    Ok(None) => break SessionExit::Reconnect,
+                    Ok(None) => break 'session SessionExit::Reconnect,
                     Ok(Some(env)) => {
-                        match driver.handle_inbound(env) {
-                            Ok(outbox) => {
-                                for env in outbox {
-                                    if let Err(e) = conn.send_envelope(&env).await {
-                                        warn!(error = %e, "send_envelope failed; reconnecting");
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(e) => warn!(error = %e, "handle_inbound failed"),
+                        if handle_inbound(env, &mut engine, &mut driver, &out_tx)
+                            .await
+                            .is_err()
+                        {
+                            warn!("writer gone while handling inbound; reconnecting");
+                            break 'session SessionExit::Reconnect;
                         }
                     }
-                    Err(TransportError::Closed(Some(4001), _)) => break SessionExit::TokenInvalid,
-                    Err(TransportError::Closed(Some(4002), _)) => break SessionExit::ClipboardSyncDisabled,
+                    Err(TransportError::Closed(Some(4001), _)) => break 'session SessionExit::TokenInvalid,
+                    Err(TransportError::Closed(Some(4002), _)) => break 'session SessionExit::ClipboardSyncDisabled,
                     Err(e) => {
                         warn!(error = %e, "WebSocket read error; reconnecting");
-                        break SessionExit::Reconnect;
+                        break 'session SessionExit::Reconnect;
                     }
                 }
             }
 
-            // 2. Local clipboard change.
+            // 2. A pulled inbound stream finished → apply it to the clipboard.
+            Some(done) = completed_rx.recv() => {
+                if let Some(bytes) = done.bytes {
+                    driver.apply(&done.meta.mime, bytes);
+                }
+            }
+
+            // 3. Local clipboard change → ClipboardOffer.
             Some(()) = tick_rx.recv() => {
                 match bridge.read_representations() {
                     Ok(reps) => {
@@ -768,46 +805,35 @@ async fn run_session(
                             .into_iter()
                             .filter(|r| !driver.should_suppress(r))
                             .collect();
-                        match driver.build_local_offer(reps) {
-                            Ok(Some((env, id))) => {
-                                debug!(offer_id = id, "sending ClipboardOfferV1");
-                                if let Err(e) = conn.send_envelope(&env).await {
-                                    warn!(error = %e, "send offer failed; reconnecting");
-                                    break SessionExit::Reconnect;
-                                }
+                        if let Some(env) = driver.build_offer(reps).await {
+                            if out_tx.send(env).await.is_err() {
+                                break 'session SessionExit::Reconnect;
                             }
-                            Ok(None) => {}
-                            Err(e) => warn!(error = %e, "build_local_offer failed"),
                         }
                     }
                     Err(e) => warn!(error = %e, "read_representations failed"),
                 }
             }
 
-            // 3. Supervisor command.
+            // 4. Supervisor command.
             Some(cmd) = cmd_rx.recv() => {
                 match &cmd {
-                    AgentCommand::Shutdown => break SessionExit::Shutdown,
+                    AgentCommand::Shutdown => break 'session SessionExit::Shutdown,
                     _ => handle_command_idle(cmd, token_store, hub),
                 }
             }
 
-            // 4. Ping + idle check tick.
-            _ = ping.tick() => {
-                let idle = conn.idle_for();
+            // 5. Idle-timeout check.
+            _ = idle_check.tick() => {
+                let idle = reader.idle_for();
                 if idle > IDLE_TIMEOUT {
                     warn!(
                         idle_secs = idle.as_secs(),
                         idle_timeout_secs = IDLE_TIMEOUT.as_secs(),
                         "no inbound frames within idle timeout; reconnecting"
                     );
-                    break SessionExit::Reconnect;
+                    break 'session SessionExit::Reconnect;
                 }
-                if let Err(e) = conn.send_ping().await {
-                    warn!(error = %e, "ping send failed; reconnecting");
-                    break SessionExit::Reconnect;
-                }
-                trace!(idle_secs = idle.as_secs(), "sent ping");
             }
         }
     };
@@ -815,8 +841,116 @@ async fn run_session(
     if let Some(w) = watcher {
         w.stop();
     }
-    let _ = conn.close().await;
+    // Tear down in order: abort in-flight stream tasks, then drop every `out_tx`
+    // sender (this loop's + the engine's) so the writer observes a closed
+    // channel, flushes a graceful Close, and exits. Skip the join if the writer
+    // already died (its handle is spent — re-polling it would panic).
+    engine.reset();
+    drop(engine);
+    drop(out_tx);
+    if !writer_dead {
+        let _ = tokio::time::timeout(Duration::from_secs(1), writer_handle).await;
+    }
     exit
+}
+
+/// Owns the WS sink for one session: serializes queued [`Envelope`]s and emits
+/// a periodic keepalive ping. Exits — closing the WS — when `out_rx` closes
+/// (session teardown) or a send fails (broken link; the main loop notices the
+/// finished handle and reconnects).
+async fn writer_task(mut sink: ConnSink, mut out_rx: mpsc::Receiver<Envelope>) {
+    const PING_INTERVAL: Duration = Duration::from_secs(20);
+    let mut ping = tokio::time::interval(PING_INTERVAL);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping.tick().await; // consume the immediate first tick
+
+    loop {
+        tokio::select! {
+            biased;
+            maybe = out_rx.recv() => match maybe {
+                Some(env) => {
+                    if let Err(e) = sink.send_envelope(&env).await {
+                        warn!(error = %e, "writer send failed; closing session");
+                        return;
+                    }
+                }
+                None => break, // all senders dropped → session over
+            },
+            _ = ping.tick() => {
+                if let Err(e) = sink.send_ping().await {
+                    warn!(error = %e, "writer ping failed; closing session");
+                    return;
+                }
+                trace!("sent keepalive ping");
+            }
+        }
+    }
+    let _ = sink.close().await;
+}
+
+/// Demux one inbound envelope: mutate the planner/engine and enqueue any
+/// responses on `out_tx`. A fresh `Hello` resets all per-connection state.
+/// Returns `Err(())` if the writer channel is gone (→ the session reconnects).
+async fn handle_inbound(
+    env: Envelope,
+    engine: &mut StreamEngine,
+    driver: &mut ClipDriver,
+    out_tx: &mpsc::Sender<Envelope>,
+) -> Result<(), ()> {
+    let Some(msg) = env.message else {
+        warn!("inbound envelope without a message; ignoring");
+        return Ok(());
+    };
+    match msg {
+        envelope::Message::Hello(hello) => {
+            engine.reset();
+            driver.reset();
+            let caps = transport::parse_peer_hello(hello);
+            let supports_clipboard = caps.supports_feature(Feature::ClipboardV1);
+            driver.set_peer(caps);
+            info!(
+                supports_clipboard,
+                "peer Hello received; per-connection state reset"
+            );
+            out_tx.send(transport::build_hello()).await.map_err(|_| ())?;
+        }
+        envelope::Message::ClipboardOffer(offer) => {
+            // Inlined reps are applied inside handle_offer; the rest come back
+            // as pull requests. Open an inbound stream for each and ask the
+            // peer to send it.
+            for req in driver.handle_offer(offer).await {
+                let stream_id =
+                    engine.open_inbound(req.compression, req.size, req.meta.clone(), Sink::Mem);
+                out_tx
+                    .send(driver.stream_open_for(&req, stream_id))
+                    .await
+                    .map_err(|_| ())?;
+            }
+        }
+        envelope::Message::StreamOpen(open) => match driver.handle_stream_open(open) {
+            StreamOpenOutcome::Spawn {
+                stream_id,
+                source,
+                compression,
+            } => engine.start_outbound(stream_id, source, compression),
+            StreamOpenOutcome::Reply(env) => out_tx.send(env).await.map_err(|_| ())?,
+        },
+        envelope::Message::StreamData(data) => engine.on_data(data.stream_id, data.data).await,
+        envelope::Message::StreamClose(close) => {
+            let status = stream_close::Status::try_from(close.status)
+                .unwrap_or(stream_close::Status::StreamStatusError);
+            engine.on_close(close.stream_id, status).await;
+        }
+        envelope::Message::StreamCancel(cancel) => {
+            if let Some(env) = engine.cancel_outbound(cancel.stream_id) {
+                out_tx.send(env).await.map_err(|_| ())?;
+            }
+        }
+        envelope::Message::DragOffer(_) | envelope::Message::DragEnd(_) => {
+            warn!("received a drag message but FEATURE_DRAG_V1 is not implemented yet; ignoring");
+        }
+    }
+    Ok(())
 }
 
 async fn drain_until_close(conn: &mut Connection) -> SessionExit {

@@ -7,8 +7,6 @@
 //!   authoritative schema; vendored from the JetKVM repo).
 //! - [`codec`] — thin `Envelope::encode` / `decode_envelope` helpers around
 //!   `prost::Message`.
-//! - [`compression`] — raw RFC 1951 deflate with a configurable decode cap
-//!   (defaults to the relay's 64 KiB hard limit).
 //! - [`mime`] — W3C Async Clipboard API MIME allow-list (`text/plain[;…]`,
 //!   `text/html`, `image/png`, `text/uri-list`, `image/svg+xml`, `web …`).
 //! - [`token`] — 256-bit base32 pairing token codec, hyphen-tolerant.
@@ -32,11 +30,9 @@ pub mod v1 {
 }
 
 pub mod codec;
-pub mod compression;
 pub mod mime;
 pub mod token;
 
 pub use codec::{decode_envelope, encode_envelope, CodecError, WIRE_VERSION};
-pub use compression::{deflate, inflate, CompressionError, MAX_INFLATED_BYTES};
 pub use mime::is_async_clipboard_mime;
 pub use token::{decode_token, format_token_for_display, generate_token, TokenError, TOKEN_LEN};

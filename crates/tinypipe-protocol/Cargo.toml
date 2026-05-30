@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "tinypipe wire-protocol primitives for the JetKVM clipboard relay (prost-generated Envelope, token, compression, MIME helpers)."
+description = "tinypipe wire-protocol primitives for the JetKVM clipboard relay (prost-generated Envelope, token, MIME helpers)."
 build = "build.rs"
 
 [dependencies]
@@ -13,9 +13,6 @@ data-encoding = "2"
 thiserror = "1"
 getrandom = "0.2"
 prost = "0.13"
-# Raw RFC 1951 deflate (no zlib/gzip header) for ClipboardOfferV1/ResponseV1
-# inline payloads. `rust_backend` keeps us off the system `libz`.
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [build-dependencies]
 prost-build = "0.13"

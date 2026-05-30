@@ -15,14 +15,16 @@
 
 pub mod agent;
 pub mod autostart;
-pub mod clip_v1;
+pub mod clip;
 pub mod clipboard;
 pub mod discovery;
 pub mod secrets;
+pub mod stream;
 pub mod transport;
 
 pub use agent::{Agent, AgentError, AgentStateKind, AgentStateView};
-pub use clip_v1::{ClipDriver, ClipV1Error};
+pub use clip::ClipDriver;
+pub use stream::{Completed, ItemMeta, Sink, Source, StreamEngine, StreamError};
 pub use clipboard::{
     ClipboardBridge, ClipboardError, Representation, WatcherHandle, MIME_IMAGE_PNG, MIME_TEXT_HTML,
     MIME_TEXT_PLAIN, MIME_URI_LIST,

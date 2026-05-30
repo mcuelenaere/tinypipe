@@ -73,9 +73,9 @@ mod tests {
 
     fn hello_envelope() -> Envelope {
         envelope_with(envelope::Message::Hello(Hello {
-            protocol_version: 1,
-            compressions: vec![Compression::None as i32, Compression::Deflate as i32],
-            supported_features: vec![Feature::ClipboardWriteV1 as i32],
+            user_agent: "tinypipe/test".into(),
+            supported_compressions: vec![Compression::None as i32, Compression::Deflate as i32],
+            supported_features: vec![Feature::ClipboardV1 as i32],
         }))
     }
 
@@ -88,8 +88,8 @@ mod tests {
         let msg = back.message.unwrap();
         match msg {
             envelope::Message::Hello(h) => {
-                assert_eq!(h.protocol_version, 1);
-                assert_eq!(h.compressions.len(), 2);
+                assert_eq!(h.user_agent, "tinypipe/test");
+                assert_eq!(h.supported_compressions.len(), 2);
                 assert_eq!(h.supported_features.len(), 1);
             }
             other => panic!("expected Hello, got {other:?}"),

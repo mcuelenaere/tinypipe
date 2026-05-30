@@ -33,6 +33,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use http::Request;
 use thiserror::Error;
@@ -82,8 +83,6 @@ pub enum TransportError {
     Ws(#[from] tokio_tungstenite::tungstenite::Error),
     #[error("codec: {0}")]
     Codec(#[from] tinypipe_protocol::CodecError),
-    #[error("peer Hello reports unsupported protocol_version {got} (expected 1)")]
-    HelloVersion { got: u32 },
     #[error("connection closed: code={0:?}, reason={1:?}")]
     Closed(Option<u16>, String),
 }
@@ -102,20 +101,6 @@ pub struct PeerCapabilities {
 impl PeerCapabilities {
     pub fn supports_feature(&self, f: Feature) -> bool {
         self.features.contains(&f)
-    }
-
-    /// Pick a compression to use for outbound payloads. Prefers DEFLATE if
-    /// available; falls back to NONE. Returns `None` if the peer advertised
-    /// no compatible compression at all (shouldn't happen — NONE must always
-    /// be present).
-    pub fn pick_outbound_compression(&self) -> Option<Compression> {
-        if self.compressions.contains(&Compression::Deflate) {
-            Some(Compression::Deflate)
-        } else if self.compressions.contains(&Compression::None) {
-            Some(Compression::None)
-        } else {
-            None
-        }
     }
 }
 
@@ -209,6 +194,97 @@ where
             .await?;
         Ok(())
     }
+
+    /// Split into a read half (driven by the session demux loop) and a write
+    /// half (owned by a dedicated writer task). This lets a backpressured send
+    /// proceed without blocking inbound reads — required once large streams
+    /// can saturate the link.
+    pub fn split(self) -> (ConnSink<S>, ConnReader<S>) {
+        let (sink, stream) = self.ws.split();
+        (
+            ConnSink { sink },
+            ConnReader {
+                stream,
+                last_recv: self.last_recv,
+            },
+        )
+    }
+}
+
+/// Read half of a split [`Connection`].
+pub struct ConnReader<S = TlsStream<TcpStream>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    stream: SplitStream<WebSocketStream<S>>,
+    last_recv: Instant,
+}
+
+impl<S> ConnReader<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    /// Read until the next [`Envelope`] (skipping text/ping/pong). `Ok(None)`
+    /// on clean close. Updates the idle clock on every inbound frame.
+    pub async fn next_envelope(&mut self) -> Result<Option<Envelope>, TransportError> {
+        loop {
+            let Some(msg) = self.stream.next().await else {
+                return Ok(None);
+            };
+            self.last_recv = Instant::now();
+            match msg? {
+                Message::Binary(bytes) => return Ok(Some(codec::decode_envelope(&bytes)?)),
+                Message::Close(frame) => {
+                    let (code, reason) = frame
+                        .map(|CloseFrame { code, reason }| (Some(u16::from(code)), reason.to_string()))
+                        .unwrap_or((None, String::new()));
+                    debug!(?code, %reason, "peer closed WebSocket");
+                    return Err(TransportError::Closed(code, reason));
+                }
+                Message::Ping(_) => trace!("received ping (auto-pong queued)"),
+                Message::Pong(_) => trace!("received pong"),
+                Message::Text(_) | Message::Frame(_) => trace!("dropping non-binary WS message"),
+            }
+        }
+    }
+
+    pub fn idle_for(&self) -> Duration {
+        self.last_recv.elapsed()
+    }
+}
+
+/// Write half of a split [`Connection`], owned by the writer task.
+pub struct ConnSink<S = TlsStream<TcpStream>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    sink: SplitSink<WebSocketStream<S>, Message>,
+}
+
+impl<S> ConnSink<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    pub async fn send_envelope(&mut self, env: &Envelope) -> Result<(), TransportError> {
+        let bytes = codec::encode_envelope(env)?;
+        self.sink.send(Message::Binary(Bytes::from(bytes))).await?;
+        Ok(())
+    }
+
+    pub async fn send_ping(&mut self) -> Result<(), TransportError> {
+        self.sink.send(Message::Ping(Bytes::new())).await?;
+        Ok(())
+    }
+
+    pub async fn close(mut self) -> Result<(), TransportError> {
+        self.sink
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "tinypipe agent shutting down".into(),
+            })))
+            .await?;
+        Ok(())
+    }
 }
 
 /// Open a TLS-WebSocket connection to a discovered candidate. Returns
@@ -244,7 +320,7 @@ pub async fn open(candidate: &Candidate, token: &[u8; 32]) -> Result<Connection,
         .header("Connection", "Upgrade")
         .header("Sec-WebSocket-Version", "13")
         .header("Sec-WebSocket-Key", generate_key())
-        .header("User-Agent", "tinypipe-agent/0.1")
+        .header("User-Agent", USER_AGENT)
         .body(())
         .map_err(|e| TransportError::Handshake(format!("build request: {e}")))?;
 
@@ -278,35 +354,34 @@ fn map_http_status(status: u16) -> TransportError {
     }
 }
 
-/// Build the agent-side Hello.
+/// Our `Hello.user_agent` — informational, like an HTTP User-Agent.
+pub const USER_AGENT: &str = concat!("tinypipe/", env!("CARGO_PKG_VERSION"));
+
+/// Build the agent-side Hello. We advertise the compressions we can decode:
+/// NONE, DEFLATE, ZSTD, and BROTLI.
 pub fn build_hello() -> Envelope {
     codec::envelope_with(envelope::Message::Hello(Hello {
-        protocol_version: 1,
-        compressions: vec![Compression::None as i32, Compression::Deflate as i32],
-        supported_features: vec![Feature::ClipboardWriteV1 as i32],
+        user_agent: USER_AGENT.to_string(),
+        supported_compressions: vec![
+            Compression::None as i32,
+            Compression::Deflate as i32,
+            Compression::Zstd as i32,
+            Compression::Brotli as i32,
+        ],
+        supported_features: vec![Feature::ClipboardV1 as i32],
     }))
 }
 
-/// Decode the peer's `Hello` into a [`PeerCapabilities`]. Called by the
-/// session loop (via `ClipDriver::handle_inbound`) whenever an inbound
-/// envelope's `message` is the `Hello` variant. Returns an error only on
-/// protocol-version mismatch — every other field is preserved
-/// best-effort (unknown enum values are skipped per proto3 semantics).
-pub fn parse_peer_hello(hello: Hello) -> Result<PeerCapabilities, TransportError> {
-    if hello.protocol_version != 1 {
-        return Err(TransportError::HelloVersion {
-            got: hello.protocol_version,
-        });
-    }
+/// Decode the peer's `Hello` into a [`PeerCapabilities`]. Unknown enum values
+/// are skipped (proto3 semantics); NONE is force-included as the mandatory
+/// identity floor. The session adopts these fresh on every inbound Hello.
+pub fn parse_peer_hello(hello: Hello) -> PeerCapabilities {
     let mut compressions: Vec<Compression> = hello
-        .compressions
+        .supported_compressions
         .into_iter()
         .filter_map(|i| Compression::try_from(i).ok())
         .filter(|c| !matches!(c, Compression::Unspecified))
         .collect();
-    // Always include NONE as a hard floor — the spec requires every
-    // endpoint to accept identity. This guards against a peer that
-    // forgot to advertise it.
     if !compressions.contains(&Compression::None) {
         compressions.push(Compression::None);
     }
@@ -316,10 +391,10 @@ pub fn parse_peer_hello(hello: Hello) -> Result<PeerCapabilities, TransportError
         .filter_map(|i| Feature::try_from(i).ok())
         .filter(|f| !matches!(f, Feature::Unspecified))
         .collect();
-    Ok(PeerCapabilities {
+    PeerCapabilities {
         compressions,
         features,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -357,17 +432,17 @@ mod tests {
     }
 
     #[test]
-    fn build_hello_advertises_v1() {
+    fn build_hello_advertises_clipboard_and_codecs() {
         let env = build_hello();
         assert_eq!(env.version, 1);
         match env.message.as_ref().unwrap() {
             envelope::Message::Hello(h) => {
-                assert_eq!(h.protocol_version, 1);
-                assert!(h
-                    .supported_features
-                    .contains(&(Feature::ClipboardWriteV1 as i32)));
-                // NONE compression is mandatory.
-                assert!(h.compressions.contains(&(Compression::None as i32)));
+                assert!(!h.user_agent.is_empty());
+                assert!(h.supported_features.contains(&(Feature::ClipboardV1 as i32)));
+                // NONE compression is mandatory; we also advertise the rest.
+                assert!(h.supported_compressions.contains(&(Compression::None as i32)));
+                assert!(h.supported_compressions.contains(&(Compression::Zstd as i32)));
+                assert!(h.supported_compressions.contains(&(Compression::Brotli as i32)));
             }
             _ => panic!("expected Hello envelope"),
         }
@@ -376,15 +451,14 @@ mod tests {
     #[test]
     fn parse_peer_hello_happy_path() {
         let hello = Hello {
-            protocol_version: 1,
-            compressions: vec![Compression::None as i32, Compression::Deflate as i32],
-            supported_features: vec![Feature::ClipboardWriteV1 as i32],
+            user_agent: "regi/1.2".into(),
+            supported_compressions: vec![Compression::None as i32, Compression::Deflate as i32],
+            supported_features: vec![Feature::ClipboardV1 as i32],
         };
-        let caps = parse_peer_hello(hello).unwrap();
-        assert!(caps.supports_feature(Feature::ClipboardWriteV1));
+        let caps = parse_peer_hello(hello);
+        assert!(caps.supports_feature(Feature::ClipboardV1));
         assert!(caps.compressions.contains(&Compression::None));
         assert!(caps.compressions.contains(&Compression::Deflate));
-        assert_eq!(caps.pick_outbound_compression(), Some(Compression::Deflate));
     }
 
     #[test]
@@ -392,23 +466,12 @@ mod tests {
         // Spec-compliant senders always advertise NONE; defensive coding
         // injects it anyway if the sender forgot.
         let hello = Hello {
-            protocol_version: 1,
-            compressions: vec![Compression::Deflate as i32],
+            user_agent: String::new(),
+            supported_compressions: vec![Compression::Deflate as i32],
             supported_features: vec![],
         };
-        let caps = parse_peer_hello(hello).unwrap();
+        let caps = parse_peer_hello(hello);
         assert!(caps.compressions.contains(&Compression::None));
-    }
-
-    #[test]
-    fn parse_peer_hello_rejects_wrong_protocol_version() {
-        let hello = Hello {
-            protocol_version: 2,
-            compressions: vec![Compression::None as i32],
-            supported_features: vec![],
-        };
-        let err = parse_peer_hello(hello).unwrap_err();
-        assert!(matches!(err, TransportError::HelloVersion { got: 2 }));
     }
 
     #[tokio::test]
@@ -429,26 +492,26 @@ mod tests {
             last_recv: Instant::now(),
         };
 
-        // Server pushes a ClipboardRequestV1; assert next_envelope decodes it.
-        let req = codec::envelope_with(envelope::Message::Request(
-            tinypipe_protocol::v1::ClipboardRequestV1 {
-                offer_id: 7,
-                mime: "text/plain".into(),
+        // Server pushes a StreamData frame; assert next_envelope decodes it.
+        let frame = codec::envelope_with(envelope::Message::StreamData(
+            tinypipe_protocol::v1::StreamData {
+                stream_id: 7,
+                data: b"hello".to_vec(),
             },
         ));
         server
             .send(Message::Binary(Bytes::from(
-                codec::encode_envelope(&req).unwrap(),
+                codec::encode_envelope(&frame).unwrap(),
             )))
             .await
             .unwrap();
         let got = conn.next_envelope().await.unwrap().unwrap();
         match got.message.unwrap() {
-            envelope::Message::Request(r) => {
-                assert_eq!(r.offer_id, 7);
-                assert_eq!(r.mime, "text/plain");
+            envelope::Message::StreamData(d) => {
+                assert_eq!(d.stream_id, 7);
+                assert_eq!(d.data, b"hello");
             }
-            other => panic!("expected Request, got {other:?}"),
+            other => panic!("expected StreamData, got {other:?}"),
         }
     }
 }
