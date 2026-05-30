@@ -103,7 +103,9 @@ pub fn show(app: &Application, agent: Rc<Agent>) {
     // Focus the entry on first show so JetKVM-typed keystrokes land here.
     {
         let entry = entry.clone();
-        window.connect_show(move |_| entry.grab_focus());
+        window.connect_show(move |_| {
+            entry.grab_focus();
+        });
     }
 
     window.present();

@@ -53,10 +53,10 @@ pub fn run() -> Result<()> {
     });
 
     let code = app.run();
-    if code.value() == 0 {
+    if code == glib::ExitCode::SUCCESS {
         Ok(())
     } else {
-        Err(anyhow!("gtk application exited with code {}", code.value()))
+        Err(anyhow!("gtk application exited with failure: {code:?}"))
     }
 }
 
