@@ -33,7 +33,6 @@ async-compression = { version = "0.4.36", default-features = false, features = [
 pin-project-lite = "0.2.17"
 
 [dev-dependencies]
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 
