@@ -48,10 +48,13 @@ pub fn run() -> Result<()> {
 
 #[derive(Default, NwgUi)]
 pub struct TinypipeApp {
-    /// Default tray icon. `OemIcon::Information` is a placeholder — replace
-    /// with a real .ico embedded in the binary once we have one. We swap
-    /// this for state-specific icons inside `refresh()` once we ship them.
-    #[nwg_resource(source_system: Some(nwg::OemIcon::Information))]
+    /// Reads resources already linked into the running .exe (the current
+    /// module). build.rs + resources/tinypipe.rc embed the icon as id 1.
+    #[nwg_resource]
+    embed: nwg::EmbedResource,
+
+    /// Default tray icon, loaded from embedded resource id 1.
+    #[nwg_resource(source_embed: Some(&data.embed), source_embed_id: 1)]
     icon_default: nwg::Icon,
 
     /// Hidden message-only window that hosts the tray + timer + popup menu.

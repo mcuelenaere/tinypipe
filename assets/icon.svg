@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  tinypipe app icon — PLACEHOLDER.
+
+  Single source of truth for every platform icon (macOS .icns, Windows .ico,
+  Linux hicolor PNGs). Regenerate the rasters after editing:
+
+      ./assets/generate-icons.sh
+
+  Replace this file with a real design when one exists; packaging metadata
+  references the produced rasters, not this SVG directly.
+
+  Motif: two endpoints (host + JetKVM) joined by an elbow pipe — "tinypipe".
+  Shapes are fills only (no stroked paths) so even minimal SVG renderers
+  rasterize it faithfully.
+-->
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <rect x="0" y="0" width="1024" height="1024" rx="224" fill="#0E7C86"/>
+  <!-- elbow pipe: vertical + horizontal rounded bars that overlap -->
+  <rect x="268" y="312" width="104" height="392" rx="52" fill="#FFFFFF"/>
+  <rect x="320" y="652" width="392" height="104" rx="52" fill="#FFFFFF"/>
+  <!-- endpoint nodes -->
+  <circle cx="320" cy="312" r="92" fill="#FFFFFF"/>
+  <circle cx="712" cy="704" r="92" fill="#FFFFFF"/>
+</svg>

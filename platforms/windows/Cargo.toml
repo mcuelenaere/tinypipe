@@ -1,11 +1,13 @@
 [package]
 name = "tinypipe-windows"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "tinypipe agent for Windows: Win32 tray + pair / settings dialogs."
+# Embeds the app icon into the .exe (no-op when not targeting Windows).
+build = "build.rs"
 
 [[bin]]
 name = "tinypipe-windows"
@@ -22,7 +24,9 @@ anyhow = "1"
 # non-Windows targets, so this whole crate cleanly skips compilation when
 # `cargo build --workspace` runs on macOS / Linux (gated in src/main.rs).
 [target.'cfg(target_os = "windows")'.dependencies]
-native-windows-gui = "1.0"
+# `embed-resource` feature enables nwg::EmbedResource / Icon::from_embed, used
+# to load the icon build.rs bakes into the exe (resource id 1) for the tray.
+native-windows-gui = { version = "1.0", features = ["embed-resource"] }
 native-windows-derive = "1.0"
 # WinRT bindings for `Windows.Devices.Enumeration.DeviceInformation` (the
 # documented mDNS browse path on Windows — goes through the system mDNS
@@ -47,3 +51,11 @@ windows = { version = "0.58", features = [
 # instances to `Agent::start_with`. tinypipe-core already pulls in the
 # full tokio crate transitively; `sync` is the minimum we need here.
 tokio = { version = "1", default-features = false, features = ["sync"] }
+
+# Compiles resources/tinypipe.rc (the icon) into the binary. Not target-gated:
+# build.rs references `embed_resource` unconditionally and only *calls* it when
+# CARGO_CFG_TARGET_OS == "windows", so the crate must be present on every host
+# (it builds cross-platform and only shells out to a resource compiler when the
+# windows branch actually runs).
+[build-dependencies]
+embed-resource = "2"

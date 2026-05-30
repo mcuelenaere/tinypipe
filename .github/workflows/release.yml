@@ -1,0 +1,218 @@
+name: release
+
+# Build the per-platform installers and attach them to a GitHub Release.
+#
+#   git tag v0.1.0 && git push origin v0.1.0   → full release (draft)
+#   Actions ▸ release ▸ Run workflow            → dry run (builds + artifacts,
+#                                                 no Release published)
+#
+# Artifacts:
+#   macOS    Tinypipe-<ver>.dmg   (universal; ad-hoc/unsigned for now — see
+#                                  build-app.sh for the env that adds Developer
+#                                  ID signing + notarization later)
+#   Windows  tinypipe-<ver>.msi   (WiX; SignPath-signed when configured)
+#   Linux    *.deb + *.rpm        (cargo-deb / cargo-generate-rpm)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+# Only the release job publishes; everything else just reads the repo.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ---- Resolve the release version + assert the repo agrees with the tag ----
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: v
+        shell: bash
+        run: |
+          ws_version="$(grep -E '^version = ' Cargo.toml | head -1 | sed -E 's/.*"(.*)".*/\1/')"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            mac_version="$(grep -E 'MARKETING_VERSION:' platforms/macos/project.yml | head -1 | sed -E 's/.*"(.*)".*/\1/')"
+            echo "tag=$tag_version workspace=$ws_version macos=$mac_version"
+            if [ "$tag_version" != "$ws_version" ] || [ "$tag_version" != "$mac_version" ]; then
+              echo "::error::version mismatch — tag '$tag_version', workspace '$ws_version', macOS '$mac_version' must all match. Bump [workspace.package].version and platforms/macos/project.yml MARKETING_VERSION."
+              exit 1
+            fi
+            echo "version=$tag_version" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$ws_version" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ----------------------------- macOS .dmg ---------------------------------
+  macos:
+    needs: prepare
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - uses: arduino/setup-protoc@v3 # tinypipe-protocol's build.rs needs protoc
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install packaging tools
+        run: brew install xcodegen create-dmg
+      - name: Build universal .dmg
+        # Signing/notarization stay off until an Apple Developer account is in
+        # place; export MACOS_DEVELOPER_ID / APPLE_* here (from secrets) to
+        # enable them with no other change. See build-app.sh.
+        run: ./platforms/macos/scripts/build-app.sh --dmg
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-macos
+          path: platforms/macos/dist/Tinypipe-*.dmg
+          if-no-files-found: error
+
+  # ----------------------------- Windows .msi -------------------------------
+  windows:
+    needs: prepare
+    runs-on: windows-latest
+    # Generous: when SignPath signing is active, the submit step blocks on a
+    # human approving the request in the SignPath dashboard.
+    timeout-minutes: 90
+    env:
+      # Secrets aren't allowed in `if:` directly — gate on this env mirror.
+      HAS_SIGNPATH: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: arduino/setup-protoc@v3 # tinypipe-protocol's build.rs needs protoc
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install WiX v3.14
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip -OutFile wix314.zip
+          Expand-Archive wix314.zip -DestinationPath wix314
+          "WIX_BIN=$PWD\wix314" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Install cargo-wix
+        run: cargo install cargo-wix --locked
+      - name: Build release binary
+        run: cargo build --locked --release -p tinypipe-windows
+      - name: Build MSI
+        shell: pwsh
+        run: |
+          cargo wix -p tinypipe-windows --no-build --bin-path "$env:WIX_BIN" --nocapture `
+            --install-version ${{ needs.prepare.outputs.version }} `
+            --output "target\wix\tinypipe-${{ needs.prepare.outputs.version }}-x86_64.msi"
+      - name: Upload unsigned MSI (for SignPath input / debugging)
+        id: unsigned
+        uses: actions/upload-artifact@v7
+        with:
+          name: msi-unsigned
+          path: target/wix/*.msi
+          if-no-files-found: error
+      # SignPath Foundation (free OSS signing). Configure once registered:
+      #   - repo secret  SIGNPATH_API_TOKEN
+      #   - repo vars    SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG,
+      #                  SIGNPATH_POLICY_SLUG
+      # Until then this step is skipped and the unsigned MSI is published.
+      - name: Sign MSI via SignPath
+        if: env.HAS_SIGNPATH == 'true'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+      - name: Stage MSI for release
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ -d signed ] && ls signed/*.msi >/dev/null 2>&1; then
+            cp signed/*.msi dist/
+          else
+            cp target/wix/*.msi dist/
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-windows
+          path: dist/*.msi
+          if-no-files-found: error
+
+  # -------------------------- Linux .deb + .rpm -----------------------------
+  linux:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: arduino/setup-protoc@v3 # tinypipe-protocol's build.rs needs protoc
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install build dependencies
+        # Same set as ci.yml's linux-app job: libdbus-1-dev for keyring's
+        # secret-service backend, libxdo-dev for tray-icon's menu crate.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libayatana-appindicator3-dev libdbus-1-dev libxdo-dev pkg-config
+      - name: Install packaging tools
+        run: cargo install cargo-deb cargo-generate-rpm --locked
+      - name: Build release binary
+        run: cargo build --locked --release -p tinypipe-linux
+      - name: Strip
+        run: strip target/release/tinypipe-linux
+      - name: Build .deb
+        run: cargo deb -p tinypipe-linux --no-build --no-strip
+      - name: Build .rpm
+        # Run from the workspace root: cargo-generate-rpm's -p is a package
+        # DIRECTORY (not a crate name), and its asset paths are root-relative
+        # (see platforms/linux/Cargo.toml).
+        run: cargo generate-rpm -p platforms/linux
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-linux
+          path: |
+            target/debian/*.deb
+            target/generate-rpm/*.rpm
+          if-no-files-found: error
+
+  # --------------------- Publish the GitHub Release -------------------------
+  release:
+    # Tag pushes only — dry runs stop after producing artifacts above.
+    if: github.event_name == 'push'
+    needs: [prepare, macos, windows, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: dist-*
+          merge-multiple: true
+      - name: Publish draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: tinypipe ${{ needs.prepare.outputs.version }}
+          draft: true
+          generate_release_notes: true
+          files: artifacts/**/*
