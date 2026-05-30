@@ -46,6 +46,30 @@ use tinypipe_core::{
     MIME_TEXT_PLAIN,
 };
 
+/// Look up the kernel scope_id for a named interface — needed to build a
+/// zoned `SocketAddrV6` for the `--target` connect. A link-local IPv6
+/// `connect()` fails with `EHOSTUNREACH` without the scope id telling the
+/// kernel which NIC to route through. Only the `--target` path uses this;
+/// real discovery surfaces the scope id directly off the mDNS resolution.
+fn scope_id_for(interface: &str) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let name = CString::new(interface).ok()?;
+        // SAFETY: `libc::if_nametoindex` reads a NUL-terminated C string and
+        // returns a u32. Zero is the "no such interface" sentinel. No memory
+        // is allocated by libc; `name` outlives the call.
+        let idx = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        (idx != 0).then_some(idx)
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows: single-NIC IPv6 setups still work with scope_id=0.
+        let _ = interface;
+        None
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "smoke", about = "tinypipe JetKVM relay smoke test")]
 struct Args {
@@ -135,7 +159,7 @@ fn real_main() -> Result<()> {
     let beacon_rx = match &args.target {
         Some((iface, addr, port)) => {
             info!(iface = %iface, %addr, port, "using --target; skipping beacon discovery");
-            let scope_id = tinypipe_core::scope_id_for(iface)
+            let scope_id = scope_id_for(iface)
                 .ok_or_else(|| anyhow::anyhow!("no interface named {iface:?} on this host"))?;
             // Pre-load the channel with one candidate, then keep re-sending
             // every 5 s (matching the JetKVM beacon cadence) so the

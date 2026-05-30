@@ -5,12 +5,9 @@
 //! machine, the clipboard bridge + offer/request driver, the OS keychain
 //! token store, and the autostart plumbing.
 //!
-//! `unsafe` is `deny`ed at the crate root rather than `forbid`den so the
-//! one libc FFI we need — `if_nametoindex` for translating an interface
-//! name into a scope id — can be `#[allow]`ed locally with a safety
-//! comment. Every other module stays unsafe-free.
+//! The crate is `unsafe`-free.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
 pub mod agent;
@@ -29,5 +26,5 @@ pub use clipboard::{
     ClipboardBridge, ClipboardError, Representation, WatcherHandle, MIME_IMAGE_PNG, MIME_TEXT_HTML,
     MIME_TEXT_PLAIN, MIME_URI_LIST,
 };
-pub use discovery::{if_indextoname, is_usb_link_local, scope_id_for, Candidate, DiscoveryError};
+pub use discovery::{is_usb_link_local, Candidate};
 pub use secrets::{KeyringStore, TokenStore, TokenStoreError};

@@ -3,10 +3,9 @@
 //! Lifecycle:
 //!
 //! 1. Open a TCP6 connection to `[<peer>%<iface>]:7782`.
-//! 2. Wrap it in TLS using the same
-//!    [`crate::discovery::rustls_client_config_insecure`] we use for the
-//!    discovery beacon's payload check (USB is point-to-point — the
-//!    token is the authenticator).
+//! 2. Wrap it in TLS using [`rustls_client_config_insecure`] — cert
+//!    verification is disabled because USB is point-to-point and the
+//!    pairing token is the actual authenticator.
 //! 3. Run the WebSocket HTTP/1.1 upgrade on `/agent` with the
 //!    `Authorization: Bearer <hyphen-grouped base32 token>` header. The
 //!    hyphen grouping is cosmetic but matches what `FormatTokenForDisplay`
@@ -36,6 +35,9 @@ use std::time::{Duration, Instant};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use http::Request;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::{ClientConfig, RootCertStore, SignatureScheme};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -51,7 +53,7 @@ use tracing::{debug, trace};
 use tinypipe_protocol::v1::{envelope, Compression, Feature, Hello};
 use tinypipe_protocol::{codec, v1::Envelope};
 
-use crate::discovery::{rustls_client_config_insecure, Candidate, DiscoveryError};
+use crate::discovery::Candidate;
 
 /// Token-display format expected by the relay. The JetKVM UI shows the token
 /// hyphen-grouped 5+5+…+6 for readability; the relay accepts either form
@@ -63,8 +65,6 @@ fn token_to_header(token: &[u8; 32]) -> String {
 
 #[derive(Error, Debug)]
 pub enum TransportError {
-    #[error("discovery: {0}")]
-    Discovery(#[from] DiscoveryError),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("rustls: {0}")]
@@ -294,9 +294,8 @@ where
 /// (see the module-level doc comment).
 pub async fn open(candidate: &Candidate, token: &[u8; 32]) -> Result<Connection, TransportError> {
     // 1. TCP connect with the zoned address. The scope_id is already on
-    //    `candidate` (filled by the beacon listener from
-    //    `SocketAddrV6::scope_id()`, or by the cache-restore path from
-    //    `scope_id_for(&persisted_iface_name)`).
+    //    `candidate` — each platform backend fills it from the interface
+    //    index of the NIC the mDNS advertisement resolved on.
     let sock_addr =
         std::net::SocketAddrV6::new(candidate.peer, candidate.tcp_port, 0, candidate.scope_id);
     let tcp = TcpStream::connect(sock_addr).await?;
@@ -343,6 +342,72 @@ pub async fn open(candidate: &Candidate, token: &[u8; 32]) -> Result<Connection,
         ws,
         last_recv: Instant::now(),
     })
+}
+
+/// Build a rustls `ClientConfig` with cert verification disabled. Suitable
+/// for the JetKVM relay since USB is point-to-point and the pairing token
+/// is the actual authenticator.
+fn rustls_client_config_insecure() -> ClientConfig {
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.install_default(); // idempotent; ignore "already installed"
+
+    let roots = RootCertStore::empty();
+    let mut config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config
+        .dangerous()
+        .set_certificate_verifier(Arc::new(NoCertificateVerification));
+    config
+}
+
+#[derive(Debug)]
+struct NoCertificateVerification;
+
+impl ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ECDSA_NISTP521_SHA512,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::ED25519,
+        ]
+    }
 }
 
 fn map_http_status(status: u16) -> TransportError {
