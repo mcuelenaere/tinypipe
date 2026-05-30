@@ -17,17 +17,22 @@
 //! 1. **Read** — [`ClipboardBridge::read_representations`] snapshots the
 //!    current OS clipboard into `(mime, bytes)` tuples filtered to the
 //!    [`tinypipe_protocol::is_async_clipboard_mime`] allow-list.
-//! 2. **Write** — [`ClipboardBridge::apply`] writes one inbound
-//!    representation onto the OS clipboard.
+//! 2. **Write** — [`ClipboardSink::apply_all`] writes *all* flavors of one
+//!    clipboard item onto the OS clipboard in a single atomic `set`, so the
+//!    paste target can choose the best representation. The planner
+//!    ([`crate::clip::ClipDriver`]) collects a clipboard item's inline +
+//!    streamed reps and calls `apply_all` exactly once per item — never
+//!    flavor-by-flavor, which would collapse a multi-flavor item to whichever
+//!    write landed last.
 //!
 //! ## Echo suppression
 //!
-//! When the agent applies an inbound representation, the OS clipboard fires
-//! a change event through our own watcher. Re-broadcasting that would loop
-//! forever. We suppress by stashing the last set of bytes-per-MIME we wrote
+//! When the agent applies inbound representations, the OS clipboard fires a
+//! change event through our own watcher. Re-broadcasting that would loop
+//! forever. We suppress by stashing every flavor's bytes-per-MIME we wrote
 //! and short-circuiting any subsequent read that matches. The suppression
 //! is sticky — it stays until the user copies something different — so
-//! platforms that fire multiple change events per `set_*` are handled
+//! platforms that fire multiple change events per `set` are handled
 //! gracefully.
 
 use std::collections::HashMap;
@@ -74,7 +79,21 @@ pub struct Representation {
     pub bytes: Vec<u8>,
 }
 
-/// Echo-suppression state. Shared between the inbound `apply` calls and the
+/// The write half of the OS clipboard, as the planner sees it. Keeping it a
+/// trait lets [`crate::clip::ClipDriver`] be unit-tested with an in-memory
+/// fake that records the `apply_all` calls — the real [`ClipboardBridge`]
+/// needs a windowing-system session that CI doesn't have.
+pub trait ClipboardSink: Send + Sync {
+    /// Apply *all* flavors of one clipboard item in a single atomic write.
+    /// Echo suppression MUST be armed for every flavor before the write lands.
+    fn apply_all(&self, reps: &[Representation]) -> Result<(), ClipboardError>;
+
+    /// Returns `true` if `(mime, bytes)` matches a flavor we last wrote via
+    /// [`apply_all`]. The watcher uses this to drop echoes of our own writes.
+    fn is_suppressed(&self, mime: &str, bytes: &[u8]) -> bool;
+}
+
+/// Echo-suppression state. Shared between the inbound `apply_all` call and the
 /// outbound watcher so we don't re-broadcast our own writes.
 type SuppressionState = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
@@ -138,69 +157,6 @@ impl ClipboardBridge {
         Ok(out)
     }
 
-    /// Write one representation to the OS clipboard.
-    pub fn apply(&self, rep: &Representation) -> Result<(), ClipboardError> {
-        if !is_async_clipboard_mime(&rep.mime) {
-            return Err(ClipboardError::UnsupportedMime(rep.mime.clone()));
-        }
-        let bare = bare_mime(&rep.mime);
-        trace!(mime = %rep.mime, bytes = rep.bytes.len(), "applying inbound representation");
-
-        // Stash for echo suppression BEFORE writing so the change event
-        // raced by the OS clipboard always sees us already armed.
-        self.suppression
-            .lock()
-            .unwrap()
-            .insert(rep.mime.clone(), rep.bytes.clone());
-
-        match bare.as_str() {
-            "text/plain" => {
-                let s = std::str::from_utf8(&rep.bytes)
-                    .map_err(|e| ClipboardError::Backend(format!("text/plain not UTF-8: {e}")))?;
-                self.ctx.set_text(s.to_string())?;
-            }
-            "text/html" => {
-                let s = std::str::from_utf8(&rep.bytes)
-                    .map_err(|e| ClipboardError::Backend(format!("text/html not UTF-8: {e}")))?;
-                self.ctx.set_html(s.to_string())?;
-            }
-            "image/png" => {
-                self.ctx.set_buffer("image/png", rep.bytes.clone())?;
-            }
-            "text/uri-list" => {
-                let s = std::str::from_utf8(&rep.bytes).map_err(|e| {
-                    ClipboardError::Backend(format!("text/uri-list not UTF-8: {e}"))
-                })?;
-                let files: Vec<String> = s
-                    .lines()
-                    .map(|l| l.trim())
-                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                    .map(|l| l.strip_prefix("file://").unwrap_or(l).to_string())
-                    .collect();
-                if !files.is_empty() {
-                    self.ctx
-                        .set(vec![ClipboardContent::Files(files)])
-                        .map_err(|e| ClipboardError::Backend(e.to_string()))?;
-                }
-            }
-            other => {
-                return Err(ClipboardError::UnsupportedMime(other.to_string()));
-            }
-        }
-        Ok(())
-    }
-
-    /// Returns `true` if `(mime, bytes)` matches the last value we wrote
-    /// via [`apply`]. Used by the watcher to drop echoes.
-    pub fn is_suppressed(&self, mime: &str, bytes: &[u8]) -> bool {
-        self.suppression
-            .lock()
-            .unwrap()
-            .get(mime)
-            .map(|v| v.as_slice() == bytes)
-            .unwrap_or(false)
-    }
-
     /// Spawn the OS clipboard watcher thread. Each change ticks `notify`.
     /// The driver reads the clipboard state via [`read_representations`]
     /// after each tick — keeping the watcher itself lean.
@@ -221,6 +177,125 @@ impl ClipboardBridge {
 
         Ok(WatcherHandle { join, shutdown })
     }
+}
+
+impl ClipboardSink for ClipboardBridge {
+    fn apply_all(&self, reps: &[Representation]) -> Result<(), ClipboardError> {
+        // Map each flavor to a `ClipboardContent`. The whole point is one `set`
+        // call carrying every flavor, so the paste target picks the best one —
+        // rather than one `set` per flavor, each clobbering the last. Alongside,
+        // collect the echo-suppression entries — keyed by the *bare* MIME and
+        // recorded ONLY for flavors we actually write — so a later
+        // `read_representations` (which keys by the canonical MIME constants)
+        // matches and we don't re-broadcast our own write, and we never arm
+        // suppression for a flavor that never landed.
+        let mut contents: Vec<ClipboardContent> = Vec::with_capacity(reps.len());
+        let mut armed: Vec<(String, Vec<u8>)> = Vec::with_capacity(reps.len());
+        for rep in reps {
+            if !is_async_clipboard_mime(&rep.mime) {
+                warn!(mime = %rep.mime, "skipping non-async-clipboard MIME in apply_all");
+                continue;
+            }
+            let bare = bare_mime(&rep.mime);
+            match bare.as_str() {
+                "text/plain" => match std::str::from_utf8(&rep.bytes) {
+                    Ok(s) => contents.push(ClipboardContent::Text(s.to_string())),
+                    Err(e) => {
+                        warn!(error = %e, "text/plain not UTF-8; skipping flavor");
+                        continue;
+                    }
+                },
+                "text/html" => match std::str::from_utf8(&rep.bytes) {
+                    Ok(s) => contents.push(ClipboardContent::Html(s.to_string())),
+                    Err(e) => {
+                        warn!(error = %e, "text/html not UTF-8; skipping flavor");
+                        continue;
+                    }
+                },
+                // Raw PNG bytes via the `Other` format — identical to the
+                // `set_buffer("image/png", …)` the single-flavor path used, but
+                // composable into the one combined `set` call. Avoids needing
+                // clipboard-rs's heavy `image` feature.
+                "image/png" => {
+                    contents.push(ClipboardContent::Other(
+                        "image/png".to_string(),
+                        rep.bytes.clone(),
+                    ));
+                }
+                "text/uri-list" => match parse_uri_list(&rep.bytes) {
+                    Ok(files) if !files.is_empty() => contents.push(ClipboardContent::Files(files)),
+                    Ok(_) => continue,
+                    Err(e) => {
+                        warn!(error = %e, "text/uri-list parse failed; skipping flavor");
+                        continue;
+                    }
+                },
+                other => {
+                    warn!(mime = %other, "unsupported clipboard MIME in apply_all; skipping flavor");
+                    continue;
+                }
+            }
+            armed.push((bare, rep.bytes.clone()));
+        }
+
+        if contents.is_empty() {
+            return Ok(());
+        }
+
+        // Arm suppression BEFORE the write, so a change event the OS races
+        // against our `set` always finds us already armed for every flavor.
+        {
+            let mut sup = self.suppression.lock().unwrap();
+            for (mime, bytes) in armed {
+                sup.insert(mime, bytes);
+            }
+        }
+        trace!(
+            flavors = contents.len(),
+            "applying clipboard item atomically"
+        );
+        self.ctx
+            .set(contents)
+            .map_err(|e| ClipboardError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    fn is_suppressed(&self, mime: &str, bytes: &[u8]) -> bool {
+        // Normalize the lookup key the same way `apply_all` normalizes the
+        // arming key, so a non-canonical inbound MIME (bare `text/plain`,
+        // different charset case, …) can't slip past suppression.
+        self.suppression
+            .lock()
+            .unwrap()
+            .get(&bare_mime(mime))
+            .map(|v| v.as_slice() == bytes)
+            .unwrap_or(false)
+    }
+}
+
+/// Whether [`ClipboardSink::apply_all`] can actually render this MIME onto the
+/// OS clipboard — a strict subset of [`is_async_clipboard_mime`] (which also
+/// admits `image/svg+xml` and `web *` custom types we have no write path for).
+/// The planner gates on this so it only collects, and only pulls streams for,
+/// flavors it can apply — never stranding an item waiting on (or wasting a
+/// stream on) a flavor `apply_all` would silently skip.
+pub(crate) fn is_applicable_mime(mime: &str) -> bool {
+    matches!(
+        bare_mime(mime).as_str(),
+        "text/plain" | "text/html" | "image/png" | "text/uri-list"
+    )
+}
+
+/// Parse a `text/uri-list` body into bare file paths: trim each line, drop
+/// blanks and `#` comments, and strip a leading `file://` scheme.
+fn parse_uri_list(bytes: &[u8]) -> Result<Vec<String>, ClipboardError> {
+    let s = std::str::from_utf8(bytes)
+        .map_err(|e| ClipboardError::Backend(format!("text/uri-list not UTF-8: {e}")))?;
+    Ok(s.lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.strip_prefix("file://").unwrap_or(l).to_string())
+        .collect())
 }
 
 /// Handle returned by [`ClipboardBridge::spawn_watcher`]. Call [`stop`] to
@@ -274,5 +349,24 @@ mod tests {
         };
         let cloned = r.clone();
         assert_eq!(r, cloned);
+    }
+
+    #[test]
+    fn applicable_mime_is_what_apply_all_can_write() {
+        // The four flavors `apply_all` has arms for — params/case-insensitive.
+        for m in [
+            "text/plain",
+            "text/plain;charset=utf-8",
+            "TEXT/HTML",
+            "image/png",
+            "text/uri-list",
+        ] {
+            assert!(is_applicable_mime(m), "{m} should be applicable");
+        }
+        // On the wire allow-list but with no `apply_all` arm — must NOT be
+        // collected, else the item strands or emits an empty write.
+        for m in ["image/svg+xml", "web text/custom", "application/json"] {
+            assert!(!is_applicable_mime(m), "{m} must not be applicable");
+        }
     }
 }
