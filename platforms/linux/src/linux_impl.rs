@@ -1,9 +1,11 @@
 //! GTK4 application bootstrap + tray icon plumbing.
 //!
 //! Strategy:
-//!   - A `gtk4::Application` provides the GLib main loop. We `hold()` it on
-//!     activate so the loop stays alive even though we never show a primary
-//!     window (this is a tray app).
+//!   - A `gtk4::Application` provides the GLib main loop. We `hold()` it
+//!     during `setup()` and stash the returned `ApplicationHoldGuard` in
+//!     `AppState` so the loop stays alive even though we never show a
+//!     primary window (this is a tray app). Dropping the guard would let
+//!     the window-less app quit, so it must live for the whole run.
 //!   - `tray-icon` provides the system tray. On Linux it talks to a
 //!     `libayatana-appindicator3` daemon — see README for the GNOME caveat
 //!     where the AppIndicator extension must be installed.
@@ -39,10 +41,6 @@ pub fn run() -> Result<()> {
     // Activate fires when the GApplication starts. We use it to construct
     // the tray + start the agent.
     app.connect_activate(|app| {
-        // Hold a reference so the app doesn't quit when no windows are
-        // visible — this is a tray-resident process.
-        app.hold();
-
         match setup(app) {
             Ok(()) => info!("tray initialised"),
             Err(e) => {
@@ -72,6 +70,11 @@ struct AppState {
     quit_id: tray_icon::menu::MenuId,
     forget_item: MenuItem,
     pair_item: MenuItem,
+    // Keeps the GApplication alive while no window is visible. Dropping
+    // this guard releases the hold and lets the (window-less) tray app
+    // quit, so it must live as long as the process — `AppState` does,
+    // via the `Rc<RefCell<…>>` captured in the GLib timer/idle closures.
+    _hold: gtk4::gio::ApplicationHoldGuard,
 }
 
 fn setup(app: &Application) -> Result<()> {
@@ -130,6 +133,10 @@ fn setup(app: &Application) -> Result<()> {
         quit_id,
         forget_item,
         pair_item,
+        // Hold a reference so the app doesn't quit when no windows are
+        // visible — this is a tray-resident process. The guard is kept
+        // alive for the process lifetime by `AppState`.
+        _hold: app.hold(),
     }));
 
     // Drain tray-icon's menu-event channel from a GLib idle handler so
