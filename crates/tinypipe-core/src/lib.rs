@@ -15,6 +15,7 @@ pub mod autostart;
 pub mod clip;
 pub mod clipboard;
 pub mod discovery;
+pub mod format_map;
 pub mod secrets;
 pub mod stream;
 pub mod transport;
