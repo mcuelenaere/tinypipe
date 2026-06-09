@@ -39,7 +39,7 @@ Two features ride the same transport, each gated by a `Feature` bit in the `Hell
 | WS framing, 64 KiB cap, lifecycle, close codes, versioning    | [docs/transport.md](docs/transport.md)                                   |
 | Streaming layer, compression negotiation, inline policy, drag lifecycle | [docs/transfer.md](docs/transfer.md)                           |
 | mDNS service definition, browse pattern, caching, scoping     | [docs/discovery.md](docs/discovery.md)                                   |
-| Native-clipboard → wire MIME normalization (agent-side)       | [docs/mime.md](docs/mime.md)                                             |
+| Native-clipboard ↔ wire MIME mapping, browser-edge rules      | [docs/mime.md](docs/mime.md)                                             |
 
 Rule of thumb: a hard rule about one symbol (a field, message, enum value) lives on the proto. Anything cross-cutting (framing, discovery, MIME mapping tables, lifecycle diagrams) lives in `docs/`.
 

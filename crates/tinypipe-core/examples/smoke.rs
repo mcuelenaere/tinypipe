@@ -283,11 +283,15 @@ fn write_clipboard(mime: &str, bytes: &[u8]) -> Result<()> {
             ctx.set_html(s.to_string())
                 .map_err(|e| anyhow::anyhow!("set_html: {e}"))?;
         }
-        "image/png" => {
-            ctx.set_buffer("image/png", bytes.to_vec())
-                .map_err(|e| anyhow::anyhow!("set_buffer image/png: {e}"))?;
+        // Anything else writes raw bytes under the platform's preferred
+        // native format name (`public.png` on macOS, `"PNG"` on Windows) —
+        // writing under the literal MIME string would be invisible to other
+        // apps there.
+        other => {
+            let native = tinypipe_core::format_map::native_for_wire_mime(mime).unwrap_or(other);
+            ctx.set_buffer(native, bytes.to_vec())
+                .map_err(|e| anyhow::anyhow!("set_buffer {native:?}: {e}"))?;
         }
-        other => bail!("smoke does not know how to write MIME {other:?}"),
     }
     let _ = ClipboardContent::Text(String::new()); // keep the import alive
     Ok(())

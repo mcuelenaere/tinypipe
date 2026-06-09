@@ -7,8 +7,9 @@
 //!   authoritative schema; vendored from the JetKVM repo).
 //! - [`codec`] — thin `Envelope::encode` / `decode_envelope` helpers around
 //!   `prost::Message`.
-//! - [`mime`] — W3C Async Clipboard API MIME allow-list (`text/plain[;…]`,
-//!   `text/html`, `image/png`, `text/uri-list`, `image/svg+xml`, `web …`).
+//! - [`mime`] — wire MIME normalization ([`bare_mime`]) and sanity
+//!   validation ([`is_valid_mime`]). The wire carries real, canonical
+//!   MIME types verbatim; there is no protocol-level allow-list.
 //! - [`token`] — 256-bit base32 pairing token codec, hyphen-tolerant.
 //!
 //! Wire contract: every WebSocket binary frame is one `v1::Envelope` whose
@@ -34,5 +35,5 @@ pub mod mime;
 pub mod token;
 
 pub use codec::{decode_envelope, encode_envelope, CodecError, WIRE_VERSION};
-pub use mime::{bare_mime, is_async_clipboard_mime};
+pub use mime::{bare_mime, is_valid_mime};
 pub use token::{decode_token, format_token_for_display, generate_token, TokenError, TOKEN_LEN};

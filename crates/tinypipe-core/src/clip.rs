@@ -26,9 +26,9 @@ use tinypipe_protocol::v1::{
     envelope, stream_close, stream_open, ClipboardOffer, Compression, Envelope, Payload,
     Representation as WireRep, StreamClose, StreamOpen,
 };
-use tinypipe_protocol::{bare_mime, codec, is_async_clipboard_mime};
+use tinypipe_protocol::{bare_mime, codec, is_valid_mime};
 
-use crate::clipboard::{is_applicable_mime, ClipboardSink, Representation};
+use crate::clipboard::{ClipboardSink, Representation};
 use crate::stream::{
     compress_oneshot, decompress_oneshot, ItemMeta, Source, MAX_INBOUND_MEM_BYTES,
 };
@@ -176,9 +176,11 @@ impl ClipDriver {
             trace!("local clipboard change ignored — no peer, or peer lacks FEATURE_CLIPBOARD_V1");
             return None;
         }
+        // The read path only produces mapped, well-formed MIMEs — this is a
+        // defensive backstop, not policy.
         let reps: Vec<Representation> = reps
             .into_iter()
-            .filter(|r| is_async_clipboard_mime(&r.mime))
+            .filter(|r| is_valid_mime(&r.mime))
             .collect();
         if reps.is_empty() {
             return None;
@@ -262,9 +264,10 @@ impl ClipDriver {
     /// [`Self::on_stream_complete`] / [`Self::on_stream_failed`]) — so a
     /// multi-flavor item lands atomically.
     ///
-    /// Only flavors `apply_all` can actually write are collected; a flavor with
-    /// an unknown/unset compression is also skipped. Either way we never strand
-    /// the item on — or waste a pull stream for — a rep we couldn't apply.
+    /// `apply_all` writes any well-formed MIME generically, so collection only
+    /// drops malformed MIMEs, oversized reps, and flavors with an unknown/unset
+    /// compression — never stranding the item on (or wasting a pull stream
+    /// for) a rep we couldn't apply.
     pub async fn handle_offer(&mut self, offer: ClipboardOffer) -> Vec<InboundReq> {
         if offer.clipboard_id <= self.last_inbound_clipboard_id {
             trace!(
@@ -286,8 +289,8 @@ impl ClipDriver {
         let mut reqs = Vec::new();
         let mut slots: Vec<InboundSlot> = Vec::new();
         for rep in payload.representations {
-            if !is_applicable_mime(&rep.mime) {
-                debug!(mime = %rep.mime, "dropping clipboard MIME we can't apply");
+            if !is_valid_mime(&rep.mime) {
+                debug!(mime = %rep.mime, "dropping malformed clipboard MIME");
                 continue;
             }
             if rep.size > MAX_INBOUND_MEM_BYTES as u64 {
@@ -528,9 +531,15 @@ fn is_compressible(mime: &str) -> bool {
     {
         return false;
     }
+    // ZIP-container types (epub, OOXML's docx/xlsx/pptx, ODF…) declare it in
+    // the suffix.
+    if bare.ends_with("+zip") {
+        return false;
+    }
     !matches!(
         bare.as_str(),
-        "application/zip"
+        "application/pdf"
+            | "application/zip"
             | "application/gzip"
             | "application/x-gzip"
             | "application/x-bzip2"
@@ -584,6 +593,8 @@ mod tests {
             "application/zip",
             "application/octet-stream",
             "font/woff2",
+            "application/pdf",
+            "application/epub+zip",
         ] {
             assert!(!is_compressible(m), "{m} should not compress");
         }
@@ -872,39 +883,101 @@ mod tests {
         assert!(sink.writes().is_empty(), "no surviving flavor -> no write");
     }
 
-    /// A flavor the OS clipboard write can't render (here `image/svg+xml`, which
-    /// passes the wire allow-list but has no `apply_all` arm) is dropped at
-    /// collection time — never pulled, never stranding the item. The applicable
-    /// flavor still applies.
+    /// A malformed MIME is dropped at collection time — never pulled, never
+    /// stranding the item. The well-formed flavor still applies.
     #[tokio::test]
-    async fn unsupported_flavor_dropped_not_stranded() {
+    async fn malformed_mime_dropped_not_stranded() {
         let (mut driver, sink) = driver_with_sink();
         let reqs = driver
             .handle_offer(offer(
                 5,
                 vec![
                     inline_rep(0, MIME_TEXT_PLAIN, b"hi"),
-                    streamed_rep(1, "image/svg+xml", 100),
+                    streamed_rep(1, "not-a-mime", 100),
                 ],
             ))
             .await;
-        assert!(reqs.is_empty(), "the unwritable svg flavor is not pulled");
+        assert!(reqs.is_empty(), "the malformed flavor is not pulled");
         let writes = sink.writes();
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].len(), 1);
         assert_eq!(writes[0][0].mime, MIME_TEXT_PLAIN);
     }
 
-    /// An item whose only flavor is unwritable collects nothing and applies
+    /// An item whose only flavor is malformed collects nothing and applies
     /// nothing (rather than pulling a doomed stream or emitting an empty `set`).
     #[tokio::test]
-    async fn unwritable_only_offer_collects_nothing() {
+    async fn malformed_only_offer_collects_nothing() {
         let (mut driver, sink) = driver_with_sink();
         let reqs = driver
-            .handle_offer(offer(6, vec![inline_rep(0, "image/svg+xml", b"<svg/>")]))
+            .handle_offer(offer(6, vec![inline_rep(0, "web text/custom", b"x")]))
             .await;
         assert!(reqs.is_empty());
         assert!(sink.writes().is_empty());
+    }
+
+    /// MIMEs beyond the legacy four are first-class now: `image/svg+xml` and
+    /// `image/jpeg` flavors are collected and applied like any other.
+    /// (Regression guard — svg used to pass the wire only to be dropped at
+    /// collection by the old `is_applicable_mime` subset.)
+    #[tokio::test]
+    async fn generic_mimes_collect_and_apply() {
+        let (mut driver, sink) = driver_with_sink();
+        let reqs = driver
+            .handle_offer(offer(
+                7,
+                vec![
+                    inline_rep(0, "image/svg+xml", b"<svg/>"),
+                    inline_rep(1, "image/jpeg", b"\xff\xd8\xff"),
+                ],
+            ))
+            .await;
+        assert!(reqs.is_empty(), "both flavors are inline; nothing to pull");
+        let writes = sink.writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].len(), 2);
+        assert_eq!(writes[0][0].mime, "image/svg+xml");
+        assert_eq!(writes[0][1].mime, "image/jpeg");
+        assert_eq!(writes[0][1].bytes, b"\xff\xd8\xff");
+    }
+
+    /// Outbound offers carry MIMEs beyond the legacy four verbatim; only
+    /// malformed ones are filtered.
+    #[tokio::test]
+    async fn build_offer_passes_generic_mimes_through() {
+        let (mut driver, _sink) = driver_with_sink();
+        driver.set_peer(PeerCapabilities {
+            compressions: vec![Compression::None],
+            features: vec![tinypipe_protocol::v1::Feature::ClipboardV1],
+        });
+        let env = driver
+            .build_offer(vec![
+                Representation {
+                    mime: "image/jpeg".into(),
+                    bytes: b"\xff\xd8\xff".to_vec(),
+                },
+                Representation {
+                    mime: "text/rtf".into(),
+                    bytes: b"{\\rtf1}".to_vec(),
+                },
+                Representation {
+                    mime: "not-a-mime".into(),
+                    bytes: b"junk".to_vec(),
+                },
+            ])
+            .await
+            .expect("offer is built");
+        let Some(envelope::Message::ClipboardOffer(offer)) = env.message else {
+            panic!("expected ClipboardOffer envelope");
+        };
+        let mimes: Vec<String> = offer
+            .payload
+            .expect("payload present")
+            .representations
+            .into_iter()
+            .map(|r| r.mime)
+            .collect();
+        assert_eq!(mimes, ["image/jpeg", "text/rtf"]);
     }
 
     /// A malformed offer reusing a wire `index` across two streamed reps must
