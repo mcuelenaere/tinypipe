@@ -1,0 +1,156 @@
+# CI for the tinypipe workspace.
+#
+# Job layout mirrors the workspace's default-members split:
+#   - fmt          — rustfmt gate, runs once on Linux (formatting is OS-independent).
+#   - core         — clippy + tests for the default members (tinypipe-protocol,
+#                    tinypipe-core) on all three OSes. Core has cfg(target_os)
+#                    code paths (clipboard, keyring, autostart), so each OS
+#                    genuinely exercises different code.
+#   - linux-app    — clippy + link the GTK4/AppIndicator tray binary.
+#   - windows-app  — clippy + link the Win32/WinRT tray binary.
+#   - macos-app    — full TinypipeApp.app via build-app.sh (universal Rust
+#                    staticlib → swift-bridge package → xcodegen → xcodebuild).
+#
+# Never `cargo {clippy,build} --workspace`: tinypipe-macos-ffi links
+# tracing-oslog (macOS-only) and the platform crates only make sense on
+# their own OS. Always select packages with -p.
+#
+# protoc is required by tinypipe-protocol's build.rs (prost-build);
+# arduino/setup-protoc provides it uniformly on all three runners.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Deny warnings in our crates only — dependencies are compiled with
+  # --cap-lints allow, so their warnings can't fail the build.
+  RUSTFLAGS: -D warnings
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  core:
+    name: core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux system deps
+        if: runner.os == 'Linux'
+        # libdbus-1-dev: keyring's sync-secret-service backend links the
+        # `dbus` C library on Linux.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --locked -p tinypipe-protocol -p tinypipe-core --all-targets
+      - name: Test
+        run: cargo test --locked -p tinypipe-protocol -p tinypipe-core
+
+  linux-app:
+    name: linux app
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libayatana-appindicator3-dev libdbus-1-dev pkg-config
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --locked -p tinypipe-linux --all-targets
+      # Clippy type-checks but doesn't link; a real build catches missing
+      # system libraries (gtk4, ayatana-appindicator) at link time.
+      - name: Build
+        run: cargo build --locked -p tinypipe-linux
+
+  windows-app:
+    name: windows app
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --locked -p tinypipe-windows --all-targets
+      - name: Build
+        run: cargo build --locked -p tinypipe-windows
+
+  macos-app:
+    name: macos app
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          # build-macos-package.sh builds a universal (arm64 + x86_64)
+          # staticlib; pre-install both targets so it doesn't rustup-add
+          # mid-build.
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Install xcodegen
+        run: brew install xcodegen
+      - name: Clippy (FFI crate)
+        run: cargo clippy --locked -p tinypipe-macos-ffi --all-targets
+      - name: Build TinypipeApp.app
+        run: ./platforms/macos/scripts/build-app.sh
+      # upload-artifact strips file permissions and symlinks, which breaks
+      # .app bundles — ditto-zip first to preserve them.
+      - name: Zip .app
+        run: ditto -c -k --keepParent platforms/macos/dist/TinypipeApp.app TinypipeApp.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TinypipeApp-adhoc
+          path: TinypipeApp.zip
+          retention-days: 7
