@@ -7,15 +7,16 @@ Tray-resident agent for Linux desktops. GTK4 windows for pair / settings, plus a
 ## Quick start (on a Linux box)
 
 ```bash
-# Build deps (Debian/Ubuntu) — libdbus-1-dev is for keyring's secret-service
-# backend; protobuf-compiler for the protocol crate's prost-build step
-sudo apt install libgtk-4-dev libayatana-appindicator3-dev libdbus-1-dev protobuf-compiler
+# Build deps (Debian/Ubuntu) — libxdo for tray-icon's menu library (muda),
+# libdbus-1 for keyring's secret-service backend, protobuf-compiler for the
+# protocol crate's prost-build step
+sudo apt install libgtk-4-dev libayatana-appindicator3-dev libxdo-dev libdbus-1-dev protobuf-compiler
 
 # Build deps (Fedora)
-sudo dnf install gtk4-devel libayatana-appindicator3-devel dbus-devel protobuf-compiler
+sudo dnf install gtk4-devel libayatana-appindicator3-devel libxdo-devel dbus-devel protobuf-compiler
 
 # Build deps (Arch)
-sudo pacman -S gtk4 libayatana-appindicator dbus protobuf
+sudo pacman -S gtk4 libayatana-appindicator xdotool dbus protobuf
 
 cargo run -p tinypipe-linux
 ```

@@ -44,7 +44,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -59,7 +59,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Linux system deps
         if: runner.os == 'Linux'
         # libdbus-1-dev: keyring's sync-secret-service backend links the
@@ -84,12 +84,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Linux system deps
         run: |
           sudo apt-get update
+          # libxdo-dev: muda (tray-icon's menu library) links libxdo on Linux.
           sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libayatana-appindicator3-dev libdbus-1-dev pkg-config
+            libgtk-4-dev libayatana-appindicator3-dev libxdo-dev libdbus-1-dev pkg-config
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
@@ -109,7 +110,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
@@ -127,7 +128,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
@@ -149,7 +150,7 @@ jobs:
       # .app bundles — ditto-zip first to preserve them.
       - name: Zip .app
         run: ditto -c -k --keepParent platforms/macos/dist/TinypipeApp.app TinypipeApp.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: TinypipeApp-adhoc
           path: TinypipeApp.zip
