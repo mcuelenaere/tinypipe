@@ -42,7 +42,7 @@ use thiserror::Error;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, trace, warn};
 
-use tinypipe_protocol::is_async_clipboard_mime;
+use tinypipe_protocol::{bare_mime, is_async_clipboard_mime};
 
 /// MIME literals we expect on the wire. Senders MUST use these exact
 /// strings; receivers normalize them via [`is_async_clipboard_mime`].
@@ -223,16 +223,6 @@ impl ClipboardBridge {
     }
 }
 
-/// Strip optional MIME parameters (`;charset=utf-8`, etc.) and lower-case
-/// the bare type for case-insensitive matching.
-fn bare_mime(mime: &str) -> String {
-    let core = match mime.find(';') {
-        Some(i) => &mime[..i],
-        None => mime,
-    };
-    core.trim().to_ascii_lowercase()
-}
-
 /// Handle returned by [`ClipboardBridge::spawn_watcher`]. Call [`stop`] to
 /// signal the watcher thread to exit and join.
 pub struct WatcherHandle {
@@ -270,14 +260,6 @@ impl ClipboardHandler for Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bare_mime_strips_params_and_lowercases() {
-        assert_eq!(bare_mime("text/plain;charset=utf-8"), "text/plain");
-        assert_eq!(bare_mime("text/plain; charset=UTF-8"), "text/plain");
-        assert_eq!(bare_mime("IMAGE/PNG"), "image/png");
-        assert_eq!(bare_mime("text/html"), "text/html");
-    }
 
     // We deliberately don't test against the real OS clipboard here —
     // clipboard-rs's ClipboardContext::new() depends on a windowing-system

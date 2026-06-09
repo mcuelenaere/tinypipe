@@ -18,10 +18,10 @@ use tinypipe_protocol::v1::{
     envelope, stream_close, stream_open, ClipboardOffer, Compression, Envelope, Payload,
     Representation as WireRep, StreamClose, StreamOpen,
 };
-use tinypipe_protocol::{codec, is_async_clipboard_mime};
+use tinypipe_protocol::{bare_mime, codec, is_async_clipboard_mime};
 
 use crate::clipboard::{ClipboardBridge, Representation};
-use crate::stream::{compress_oneshot, decompress_oneshot, ItemMeta, Source};
+use crate::stream::{compress_oneshot, decompress_oneshot, ItemMeta, Source, MAX_INBOUND_MEM_BYTES};
 use crate::transport::PeerCapabilities;
 
 /// Inline representations greedily while the offer envelope stays under the
@@ -31,12 +31,15 @@ const OFFER_INLINE_BUDGET: usize = 62 * 1024;
 /// Below this uncompressed size, compressing isn't worth the overhead.
 const COMPRESS_MIN_BYTES: usize = 256;
 
-/// One representation we announced outbound, kept so we can answer a peer's
-/// `StreamOpen` for a non-inlined one. (The mime isn't needed — the puller
-/// already has it from the offer.)
+/// One representation we announced but did NOT inline, kept so we can answer a
+/// peer's `StreamOpen`. The bytes are stored **already compressed** (computed
+/// once in `build_offer`), so streaming re-frames them as-is — no second
+/// compression pass — and the receiver decodes with the offer's declared
+/// `compression`. Keyed by the wire `index` (not a vec position, since inlined
+/// reps leave gaps); `take`n on first serve (a representation is pulled once).
 struct OutRep {
-    bytes: Vec<u8>,
-    compression: Compression,
+    index: u32,
+    encoded: Option<Vec<u8>>,
 }
 
 struct OutboundOffer {
@@ -137,9 +140,12 @@ impl ClipDriver {
         let mut inline_budget = OFFER_INLINE_BUDGET;
 
         for (index, rep) in reps.into_iter().enumerate() {
+            let index = index as u32;
             let compression = self.choose_compression(&rep.mime, rep.bytes.len());
             let size = rep.bytes.len() as u64;
-            // Compress once; inline if it fits the running budget, else stream.
+            // Compress exactly once. Inline if it fits the running budget;
+            // otherwise keep the compressed bytes for streaming (so the pull
+            // re-frames them rather than compressing a second time).
             let encoded = match compress_oneshot(compression, &rep.bytes).await {
                 Ok(e) => e,
                 Err(e) => {
@@ -151,19 +157,19 @@ impl ClipDriver {
                 inline_budget -= encoded.len();
                 Some(encoded)
             } else {
+                out.push(OutRep {
+                    index,
+                    encoded: Some(encoded),
+                });
                 None
             };
             wire.push(WireRep {
-                index: index as u32,
+                index,
                 file_name: None, // Phase 1: content forms only; files arrive with drag.
                 mime: rep.mime,
                 size,
                 compression: compression as i32,
                 inline,
-            });
-            out.push(OutRep {
-                bytes: rep.bytes,
-                compression,
             });
         }
 
@@ -213,6 +219,10 @@ impl ClipDriver {
                 debug!(mime = %rep.mime, "dropping non-async-clipboard MIME");
                 continue;
             }
+            if rep.size > MAX_INBOUND_MEM_BYTES as u64 {
+                warn!(mime = %rep.mime, size = rep.size, "inbound representation exceeds in-memory limit; skipping");
+                continue;
+            }
             let compression =
                 Compression::try_from(rep.compression).unwrap_or(Compression::Unspecified);
             match rep.inline {
@@ -249,25 +259,32 @@ impl ClipDriver {
         }))
     }
 
-    /// The peer wants to pull one of our announced representations.
-    pub fn handle_stream_open(&self, open: StreamOpen) -> StreamOpenOutcome {
+    /// The peer wants to pull one of our announced representations. Matches the
+    /// pulled `index` against the stored reps (not by vec position — inlined
+    /// reps leave gaps) and hands over the already-compressed bytes by move.
+    pub fn handle_stream_open(&mut self, open: StreamOpen) -> StreamOpenOutcome {
         let stream_id = open.stream_id;
         let Some(stream_open::Source::ClipboardItem(item)) = open.source else {
             return StreamOpenOutcome::Reply(stream_unavailable(stream_id));
         };
-        let Some(local) = self.last_outbound.as_ref() else {
+        let Some(local) = self.last_outbound.as_mut() else {
             return StreamOpenOutcome::Reply(stream_unavailable(stream_id));
         };
         if item.clipboard_id != local.clipboard_id {
             return StreamOpenOutcome::Reply(stream_unavailable(stream_id));
         }
-        let Some(rep) = local.reps.get(item.index as usize) else {
+        let Some(rep) = local.reps.iter_mut().find(|r| r.index == item.index) else {
             return StreamOpenOutcome::Reply(stream_unavailable(stream_id));
         };
-        StreamOpenOutcome::Spawn {
-            stream_id,
-            source: Source::Mem(rep.bytes.clone()),
-            compression: rep.compression,
+        match rep.encoded.take() {
+            // Bytes are already compressed; stream them as-is (engine
+            // compression NONE) — the receiver decodes with the offer's algo.
+            Some(bytes) => StreamOpenOutcome::Spawn {
+                stream_id,
+                source: Source::Mem(bytes),
+                compression: Compression::None,
+            },
+            None => StreamOpenOutcome::Reply(stream_unavailable(stream_id)), // already served
         }
     }
 
@@ -288,15 +305,6 @@ fn stream_unavailable(stream_id: u32) -> Envelope {
         stream_id,
         status: stream_close::Status::StreamStatusUnavailable as i32,
     }))
-}
-
-/// Lowercased MIME with any `; charset=…` parameter stripped.
-fn bare_mime(mime: &str) -> String {
-    mime.split(';')
-        .next()
-        .unwrap_or(mime)
-        .trim()
-        .to_ascii_lowercase()
 }
 
 /// Pick the best mutually-supported codec for a representation, or NONE.

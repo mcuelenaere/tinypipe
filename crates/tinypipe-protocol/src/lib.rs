@@ -34,5 +34,5 @@ pub mod mime;
 pub mod token;
 
 pub use codec::{decode_envelope, encode_envelope, CodecError, WIRE_VERSION};
-pub use mime::is_async_clipboard_mime;
+pub use mime::{bare_mime, is_async_clipboard_mime};
 pub use token::{decode_token, format_token_for_display, generate_token, TokenError, TOKEN_LEN};

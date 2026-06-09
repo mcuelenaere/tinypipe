@@ -760,24 +760,40 @@ async fn run_session(
         tokio::select! {
             biased;
 
-            // 0. Writer task exited (a send failed / the WS broke).
+            // 0. Writer task exited (a send failed / timed out / the WS broke).
             _ = &mut writer_handle => {
                 writer_dead = true;
                 warn!("writer task exited; reconnecting");
                 break 'session SessionExit::Reconnect;
             }
 
-            // 1. Inbound WS frame.
+            // 1. Supervisor command — above the reader so a Shutdown is never
+            //    starved by a sustained inbound flood.
+            Some(cmd) = cmd_rx.recv() => {
+                match &cmd {
+                    AgentCommand::Shutdown => break 'session SessionExit::Shutdown,
+                    _ => handle_command_idle(cmd, token_store, hub),
+                }
+            }
+
+            // 2. Inbound WS frame.
             frame = reader.next_envelope() => {
                 match frame {
                     Ok(None) => break 'session SessionExit::Reconnect,
                     Ok(Some(env)) => {
+                        // A fresh Hello resets all per-connection state; discard
+                        // any completion queued from the previous generation so
+                        // it can't clobber the OS clipboard after the reset.
+                        let was_hello = matches!(env.message, Some(envelope::Message::Hello(_)));
                         if handle_inbound(env, &mut engine, &mut driver, &out_tx)
                             .await
                             .is_err()
                         {
                             warn!("writer gone while handling inbound; reconnecting");
                             break 'session SessionExit::Reconnect;
+                        }
+                        if was_hello {
+                            while completed_rx.try_recv().is_ok() {}
                         }
                     }
                     Err(TransportError::Closed(Some(4001), _)) => break 'session SessionExit::TokenInvalid,
@@ -789,14 +805,14 @@ async fn run_session(
                 }
             }
 
-            // 2. A pulled inbound stream finished → apply it to the clipboard.
+            // 3. A pulled inbound stream finished → apply it to the clipboard.
             Some(done) = completed_rx.recv() => {
                 if let Some(bytes) = done.bytes {
                     driver.apply(&done.meta.mime, bytes);
                 }
             }
 
-            // 3. Local clipboard change → ClipboardOffer.
+            // 4. Local clipboard change → ClipboardOffer.
             Some(()) = tick_rx.recv() => {
                 match bridge.read_representations() {
                     Ok(reps) => {
@@ -812,14 +828,6 @@ async fn run_session(
                         }
                     }
                     Err(e) => warn!(error = %e, "read_representations failed"),
-                }
-            }
-
-            // 4. Supervisor command.
-            Some(cmd) = cmd_rx.recv() => {
-                match &cmd {
-                    AgentCommand::Shutdown => break 'session SessionExit::Shutdown,
-                    _ => handle_command_idle(cmd, token_store, hub),
                 }
             }
 
@@ -860,6 +868,11 @@ async fn run_session(
 /// finished handle and reconnects).
 async fn writer_task(mut sink: ConnSink, mut out_rx: mpsc::Receiver<Envelope>) {
     const PING_INTERVAL: Duration = Duration::from_secs(20);
+    // A single frame/ping that can't flush within this long means the link is
+    // wedged (peer/relay stopped reading). Exit so `out_rx` closes — which wakes
+    // any `out_tx.send` parked in the demux loop with an error and lets the
+    // session reconnect, instead of hanging until the OS TCP teardown.
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await; // consume the immediate first tick
@@ -868,21 +881,30 @@ async fn writer_task(mut sink: ConnSink, mut out_rx: mpsc::Receiver<Envelope>) {
         tokio::select! {
             biased;
             maybe = out_rx.recv() => match maybe {
-                Some(env) => {
-                    if let Err(e) = sink.send_envelope(&env).await {
+                Some(env) => match tokio::time::timeout(WRITE_TIMEOUT, sink.send_envelope(&env)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
                         warn!(error = %e, "writer send failed; closing session");
                         return;
                     }
-                }
+                    Err(_) => {
+                        warn!(timeout_secs = WRITE_TIMEOUT.as_secs(), "writer send timed out; closing session");
+                        return;
+                    }
+                },
                 None => break, // all senders dropped → session over
             },
-            _ = ping.tick() => {
-                if let Err(e) = sink.send_ping().await {
+            _ = ping.tick() => match tokio::time::timeout(WRITE_TIMEOUT, sink.send_ping()).await {
+                Ok(Ok(())) => trace!("sent keepalive ping"),
+                Ok(Err(e)) => {
                     warn!(error = %e, "writer ping failed; closing session");
                     return;
                 }
-                trace!("sent keepalive ping");
-            }
+                Err(_) => {
+                    warn!(timeout_secs = WRITE_TIMEOUT.as_secs(), "writer ping timed out; closing session");
+                    return;
+                }
+            },
         }
     }
     let _ = sink.close().await;

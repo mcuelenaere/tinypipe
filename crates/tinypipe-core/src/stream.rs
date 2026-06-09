@@ -31,7 +31,9 @@ use tokio::task::JoinHandle;
 use tracing::{debug, trace, warn};
 
 use tinypipe_protocol::codec;
-use tinypipe_protocol::v1::{envelope, stream_close, Compression, Envelope, StreamClose, StreamData};
+use tinypipe_protocol::v1::{
+    envelope, stream_close, Compression, Envelope, StreamCancel, StreamClose, StreamData,
+};
 
 /// Target bytes of compressed payload per `StreamData` frame. The encoded
 /// envelope adds ~20 bytes of protobuf framing, leaving a comfortable margin
@@ -40,6 +42,13 @@ pub const CHUNK_BYTES: usize = 63 * 1024;
 /// Bounded inbound-frame queue per stream — the reader blocks forwarding here
 /// when a slow sink falls behind, which is the backpressure signal.
 const INBOUND_QUEUE: usize = 8;
+/// Absolute ceiling on a single in-memory (clipboard) inbound representation,
+/// independent of the peer-declared `size`. The streaming sink enforces the
+/// declared `size` incrementally, but a hostile/buggy peer can declare an
+/// arbitrary `size`; this caps the actual RAM a decode can consume regardless.
+/// Large *file* transfers (Phase 2) stream to disk and will use a free-space
+/// budget instead of this RAM cap.
+pub const MAX_INBOUND_MEM_BYTES: usize = 256 * 1024 * 1024;
 /// Brotli encode quality (0–11). The library default is 11 — the slowest,
 /// maximum-ratio setting; fine for a few KiB of clipboard text but far too slow
 /// for a multi-gigabyte stream (q11 runs around ~1 MB/s). 5 is the balanced
@@ -83,13 +92,32 @@ pub enum Sink {
 type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
 type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
 
-/// In-memory `AsyncWrite` whose bytes the owning task reads back via the
-/// shared handle (avoids needing `into_inner` on a boxed decoder).
-struct MemSink(Arc<Mutex<Vec<u8>>>);
+/// In-memory `AsyncWrite` whose bytes the owning task reads back via the shared
+/// handle (avoids needing `into_inner` on a boxed decoder). It enforces a hard
+/// byte `cap` *incrementally*: a write that would push the buffer past `cap`
+/// fails immediately, so a decompression bomb can never materialize beyond the
+/// cap (the decoder's `write_all` aborts mid-frame rather than after).
+struct MemSink {
+    buf: Arc<Mutex<Vec<u8>>>,
+    cap: usize,
+}
+
+impl MemSink {
+    fn new(buf: Arc<Mutex<Vec<u8>>>, cap: usize) -> Self {
+        Self { buf, cap }
+    }
+}
 
 impl AsyncWrite for MemSink {
     fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        self.get_mut().0.lock().unwrap().extend_from_slice(buf);
+        let me = self.get_mut();
+        let mut v = me.buf.lock().unwrap();
+        if v.len() + buf.len() > me.cap {
+            return Poll::Ready(Err(io::Error::other(
+                "inbound payload exceeds declared size / cap",
+            )));
+        }
+        v.extend_from_slice(buf);
         Poll::Ready(Ok(buf.len()))
     }
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -141,23 +169,22 @@ pub async fn compress_oneshot(compression: Compression, raw: &[u8]) -> io::Resul
     Ok(out)
 }
 
-/// One-shot decompress with an output cap, mirroring [`compress_oneshot`].
+/// One-shot decompress with an output cap, mirroring [`compress_oneshot`]. The
+/// cap is enforced *incrementally* by the sink (clamped to
+/// [`MAX_INBOUND_MEM_BYTES`]), so a bomb can't fully expand in RAM before the
+/// check — `write_all` errors as soon as the output would exceed the cap.
 pub async fn decompress_oneshot(
     compression: Compression,
     encoded: &[u8],
     cap: usize,
 ) -> io::Result<Vec<u8>> {
+    let cap = cap.min(MAX_INBOUND_MEM_BYTES);
     let buf = Arc::new(Mutex::new(Vec::new()));
-    let mut dec = decode_writer(compression, Box::new(MemSink(buf.clone()))).map_err(io::Error::other)?;
+    let mut dec =
+        decode_writer(compression, Box::new(MemSink::new(buf.clone(), cap))).map_err(io::Error::other)?;
     dec.write_all(encoded).await?;
     dec.shutdown().await?;
     let out = std::mem::take(&mut *buf.lock().unwrap());
-    if out.len() > cap {
-        return Err(io::Error::other(format!(
-            "decompressed payload {} exceeds cap {cap}",
-            out.len()
-        )));
-    }
     Ok(out)
 }
 
@@ -210,7 +237,17 @@ impl StreamEngine {
 
     /// Spawn the task that streams `source` (compressed with `compression`)
     /// to the peer under the `stream_id` it chose in its `StreamOpen`.
+    ///
+    /// Finished tasks are pruned first so the map stays proportional to *active*
+    /// streams over a long session. A `stream_id` that's still in flight is NOT
+    /// overwritten — that would detach (not abort) the old task and interleave
+    /// two byte streams under one id; a duplicate `StreamOpen` is ignored.
     pub fn start_outbound(&mut self, stream_id: u32, source: Source, compression: Compression) {
+        self.outbound.retain(|_, t| !t.is_finished());
+        if self.outbound.contains_key(&stream_id) {
+            warn!(stream_id, "duplicate StreamOpen for an active outbound stream; ignoring");
+            return;
+        }
         let out_tx = self.out_tx.clone();
         let task = tokio::spawn(run_outbound(stream_id, source, compression, out_tx));
         self.outbound.insert(stream_id, task);
@@ -249,6 +286,7 @@ impl StreamEngine {
             sink,
             rx,
             self.completed_tx.clone(),
+            self.out_tx.clone(),
         ));
         self.inbound.insert(stream_id, InboundHandle { tx, task });
         stream_id
@@ -317,6 +355,9 @@ async fn run_outbound(
     }
 }
 
+// A private per-task spawn entrypoint; the parameters are the task's captured
+// state, not a public API surface worth bundling into a struct.
+#[allow(clippy::too_many_arguments)]
 async fn run_inbound(
     stream_id: u32,
     compression: Compression,
@@ -325,18 +366,22 @@ async fn run_inbound(
     sink: Sink,
     mut rx: mpsc::Receiver<InboundMsg>,
     completed_tx: mpsc::Sender<Completed>,
+    out_tx: mpsc::Sender<Envelope>,
 ) {
-    // Build the sink writer + a result handle for in-memory sinks.
+    // Cap the decode at the declared size, clamped to the absolute RAM ceiling
+    // (the peer's `size` is untrusted). The sink enforces it incrementally.
+    let cap = size.min(MAX_INBOUND_MEM_BYTES as u64) as usize;
     let (writer, result): (BoxWrite, Option<Arc<Mutex<Vec<u8>>>>) = match sink {
         Sink::Mem => {
             let buf = Arc::new(Mutex::new(Vec::new()));
-            (Box::new(MemSink(buf.clone())), Some(buf))
+            (Box::new(MemSink::new(buf.clone(), cap)), Some(buf))
         }
     };
     let mut decoder = match decode_writer(compression, writer) {
         Ok(d) => d,
         Err(e) => {
             warn!(stream_id, error = %e, "inbound decoder build failed");
+            let _ = out_tx.send(stream_cancel(stream_id)).await;
             return;
         }
     };
@@ -344,24 +389,30 @@ async fn run_inbound(
     while let Some(msg) = rx.recv().await {
         match msg {
             InboundMsg::Data(data) => {
+                // A codec error or the sink's cap (zip-bomb / oversize defense)
+                // surfaces here. The sender is still streaming, so ask it to
+                // stop rather than letting it push a whole source into the void.
                 if let Err(e) = decoder.write_all(&data).await {
-                    warn!(stream_id, error = %e, "inbound decode/write failed");
+                    warn!(stream_id, error = %e, "inbound decode/write failed; cancelling");
+                    let _ = out_tx.send(stream_cancel(stream_id)).await;
                     return;
-                }
-                // Declared-size cap (zip-bomb defense) for in-memory sinks.
-                if let Some(rb) = &result {
-                    if rb.lock().unwrap().len() as u64 > size {
-                        warn!(stream_id, size, "inbound stream exceeded declared size; dropping");
-                        return;
-                    }
                 }
             }
             InboundMsg::Close(stream_close::Status::StreamStatusComplete) => {
                 if let Err(e) = decoder.shutdown().await {
-                    warn!(stream_id, error = %e, "inbound finalize failed");
+                    warn!(stream_id, error = %e, "inbound finalize failed; dropping");
                     return;
                 }
                 let bytes = result.map(|b| std::mem::take(&mut *b.lock().unwrap()));
+                // Completeness: the decompressed length MUST equal the declared
+                // size. The sink already rejects over-runs, so this catches a
+                // truncated stream the sender wrongly marked COMPLETE.
+                if let Some(b) = &bytes {
+                    if b.len() as u64 != size {
+                        warn!(stream_id, got = b.len(), size, "inbound length != declared size; dropping");
+                        return;
+                    }
+                }
                 debug!(stream_id, "inbound stream complete");
                 let _ = completed_tx.send(Completed { meta, bytes }).await;
                 return;
@@ -380,6 +431,11 @@ fn close(stream_id: u32, status: stream_close::Status) -> Envelope {
         stream_id,
         status: status as i32,
     }))
+}
+
+/// Receiver → sender: abort a stream we opened (cap exceeded, decode error).
+fn stream_cancel(stream_id: u32) -> Envelope {
+    codec::envelope_with(envelope::Message::StreamCancel(StreamCancel { stream_id }))
 }
 
 #[cfg(test)]
@@ -495,6 +551,49 @@ mod tests {
             let err = decompress_oneshot(c, &enc, 2048).await.unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::Other, "{c:?} should hit the cap");
         }
+    }
+
+    #[tokio::test]
+    async fn inbound_caps_oversized_stream_and_cancels() {
+        use std::time::Duration;
+        let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(8);
+        let (done_tx, mut done_rx) = mpsc::channel::<Completed>(1);
+        let mut eng = StreamEngine::new(out_tx, done_tx);
+        // Declared size 100, but the peer streams 300 raw bytes → over cap.
+        let id = eng.open_inbound(Compression::None, 100, meta("application/octet-stream"), Sink::Mem);
+        eng.on_data(id, vec![0u8; 300]).await;
+        let env = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .expect("cancel arrives within timeout")
+            .expect("a cancel envelope");
+        match env.message.unwrap() {
+            Message::StreamCancel(c) => assert_eq!(c.stream_id, id),
+            other => panic!("expected StreamCancel, got {other:?}"),
+        }
+        assert!(done_rx.try_recv().is_err(), "oversized stream must not complete");
+    }
+
+    #[tokio::test]
+    async fn inbound_rejects_truncated_complete() {
+        use std::time::Duration;
+        let (out_tx, mut _out_rx) = mpsc::channel::<Envelope>(8);
+        let (done_tx, mut done_rx) = mpsc::channel::<Completed>(1);
+        let mut eng = StreamEngine::new(out_tx, done_tx);
+        let id = eng.open_inbound(Compression::None, 100, meta("application/octet-stream"), Sink::Mem);
+        eng.on_data(id, vec![0u8; 50]).await; // 50 of a declared 100
+        eng.on_close(id, stream_close::Status::StreamStatusComplete).await;
+        let res = tokio::time::timeout(Duration::from_millis(300), done_rx.recv()).await;
+        assert!(res.is_err(), "truncated stream must not be reported complete");
+    }
+
+    #[tokio::test]
+    async fn duplicate_outbound_stream_id_ignored() {
+        let (out_tx, mut _out_rx) = mpsc::channel::<Envelope>(64);
+        let (done_tx, _done_rx) = mpsc::channel::<Completed>(1);
+        let mut eng = StreamEngine::new(out_tx, done_tx);
+        eng.start_outbound(5, Source::Mem(vec![0u8; 200_000]), Compression::None);
+        eng.start_outbound(5, Source::Mem(vec![1u8; 200_000]), Compression::None);
+        assert_eq!(eng.outbound.len(), 1, "duplicate stream_id must not spawn a second task");
     }
 
     #[tokio::test]
