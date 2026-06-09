@@ -21,7 +21,9 @@ use tinypipe_protocol::v1::{
 use tinypipe_protocol::{bare_mime, codec, is_async_clipboard_mime};
 
 use crate::clipboard::{ClipboardBridge, Representation};
-use crate::stream::{compress_oneshot, decompress_oneshot, ItemMeta, Source, MAX_INBOUND_MEM_BYTES};
+use crate::stream::{
+    compress_oneshot, decompress_oneshot, ItemMeta, Source, MAX_INBOUND_MEM_BYTES,
+};
 use crate::transport::PeerCapabilities;
 
 /// Inline representations greedily while the offer envelope stays under the
@@ -207,7 +209,10 @@ impl ClipDriver {
     /// immediately and return the rest as pull requests for the session loop.
     pub async fn handle_offer(&mut self, offer: ClipboardOffer) -> Vec<InboundReq> {
         if offer.clipboard_id <= self.last_inbound_clipboard_id {
-            trace!(clipboard_id = offer.clipboard_id, "ignoring stale clipboard offer");
+            trace!(
+                clipboard_id = offer.clipboard_id,
+                "ignoring stale clipboard offer"
+            );
             return Vec::new();
         }
         self.last_inbound_clipboard_id = offer.clipboard_id;
@@ -252,10 +257,12 @@ impl ClipDriver {
     pub fn stream_open_for(&self, req: &InboundReq, stream_id: u32) -> Envelope {
         codec::envelope_with(envelope::Message::StreamOpen(StreamOpen {
             stream_id,
-            source: Some(stream_open::Source::ClipboardItem(stream_open::ClipboardItem {
-                clipboard_id: req.clipboard_id,
-                index: req.index,
-            })),
+            source: Some(stream_open::Source::ClipboardItem(
+                stream_open::ClipboardItem {
+                    clipboard_id: req.clipboard_id,
+                    index: req.index,
+                },
+            )),
         }))
     }
 
@@ -440,9 +447,15 @@ mod tests {
         let big = COMPRESS_MIN_BYTES + 1;
         // Text-like → Brotli wins.
         assert_eq!(pick_compression(&p, "text/html", big), Compression::Brotli);
-        assert_eq!(pick_compression(&p, "image/svg+xml", big), Compression::Brotli);
+        assert_eq!(
+            pick_compression(&p, "image/svg+xml", big),
+            Compression::Brotli
+        );
         // Compressible but not text-like → Zstd.
-        assert_eq!(pick_compression(&p, "application/x-tar", big), Compression::Zstd);
+        assert_eq!(
+            pick_compression(&p, "application/x-tar", big),
+            Compression::Zstd
+        );
         // Already-compressed / tiny → NONE.
         assert_eq!(pick_compression(&p, "image/png", big), Compression::None);
         assert_eq!(pick_compression(&p, "text/html", 8), Compression::None);
@@ -453,10 +466,20 @@ mod tests {
         let big = COMPRESS_MIN_BYTES + 1;
         // No Brotli/Zstd → text falls back to Deflate.
         let p = peer(vec![Compression::None, Compression::Deflate]);
-        assert_eq!(pick_compression(&p, "text/plain", big), Compression::Deflate);
+        assert_eq!(
+            pick_compression(&p, "text/plain", big),
+            Compression::Deflate
+        );
         // Brotli but no Zstd → binary falls back to Brotli before Deflate.
-        let p = peer(vec![Compression::None, Compression::Deflate, Compression::Brotli]);
-        assert_eq!(pick_compression(&p, "application/x-tar", big), Compression::Brotli);
+        let p = peer(vec![
+            Compression::None,
+            Compression::Deflate,
+            Compression::Brotli,
+        ]);
+        assert_eq!(
+            pick_compression(&p, "application/x-tar", big),
+            Compression::Brotli
+        );
         // Only NONE → never compress, even text.
         let p = peer(vec![Compression::None]);
         assert_eq!(pick_compression(&p, "text/plain", big), Compression::None);

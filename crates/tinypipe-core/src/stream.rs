@@ -109,7 +109,11 @@ impl MemSink {
 }
 
 impl AsyncWrite for MemSink {
-    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let me = self.get_mut();
         let mut v = me.buf.lock().unwrap();
         if v.len() + buf.len() > me.cap {
@@ -180,8 +184,8 @@ pub async fn decompress_oneshot(
 ) -> io::Result<Vec<u8>> {
     let cap = cap.min(MAX_INBOUND_MEM_BYTES);
     let buf = Arc::new(Mutex::new(Vec::new()));
-    let mut dec =
-        decode_writer(compression, Box::new(MemSink::new(buf.clone(), cap))).map_err(io::Error::other)?;
+    let mut dec = decode_writer(compression, Box::new(MemSink::new(buf.clone(), cap)))
+        .map_err(io::Error::other)?;
     dec.write_all(encoded).await?;
     dec.shutdown().await?;
     let out = std::mem::take(&mut *buf.lock().unwrap());
@@ -245,7 +249,10 @@ impl StreamEngine {
     pub fn start_outbound(&mut self, stream_id: u32, source: Source, compression: Compression) {
         self.outbound.retain(|_, t| !t.is_finished());
         if self.outbound.contains_key(&stream_id) {
-            warn!(stream_id, "duplicate StreamOpen for an active outbound stream; ignoring");
+            warn!(
+                stream_id,
+                "duplicate StreamOpen for an active outbound stream; ignoring"
+            );
             return;
         }
         let out_tx = self.out_tx.clone();
@@ -258,7 +265,10 @@ impl StreamEngine {
         if let Some(t) = self.outbound.remove(&stream_id) {
             t.abort();
             debug!(stream_id, "outbound stream cancelled by peer");
-            Some(close(stream_id, stream_close::Status::StreamStatusCancelled))
+            Some(close(
+                stream_id,
+                stream_close::Status::StreamStatusCancelled,
+            ))
         } else {
             None
         }
@@ -321,7 +331,9 @@ async fn run_outbound(
         Ok(r) => r,
         Err(e) => {
             warn!(stream_id, error = %e, "outbound encoder build failed");
-            let _ = out_tx.send(close(stream_id, stream_close::Status::StreamStatusError)).await;
+            let _ = out_tx
+                .send(close(stream_id, stream_close::Status::StreamStatusError))
+                .await;
             return;
         }
     };
@@ -409,7 +421,12 @@ async fn run_inbound(
                 // truncated stream the sender wrongly marked COMPLETE.
                 if let Some(b) = &bytes {
                     if b.len() as u64 != size {
-                        warn!(stream_id, got = b.len(), size, "inbound length != declared size; dropping");
+                        warn!(
+                            stream_id,
+                            got = b.len(),
+                            size,
+                            "inbound length != declared size; dropping"
+                        );
                         return;
                     }
                 }
@@ -492,7 +509,11 @@ mod tests {
         }
 
         let done = r_done_rx.recv().await.expect("stream completed");
-        assert_eq!(done.bytes.unwrap(), raw, "{compression:?} round-trip mismatch");
+        assert_eq!(
+            done.bytes.unwrap(),
+            raw,
+            "{compression:?} round-trip mismatch"
+        );
     }
 
     #[tokio::test]
@@ -560,7 +581,12 @@ mod tests {
         let (done_tx, mut done_rx) = mpsc::channel::<Completed>(1);
         let mut eng = StreamEngine::new(out_tx, done_tx);
         // Declared size 100, but the peer streams 300 raw bytes → over cap.
-        let id = eng.open_inbound(Compression::None, 100, meta("application/octet-stream"), Sink::Mem);
+        let id = eng.open_inbound(
+            Compression::None,
+            100,
+            meta("application/octet-stream"),
+            Sink::Mem,
+        );
         eng.on_data(id, vec![0u8; 300]).await;
         let env = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
             .await
@@ -570,7 +596,10 @@ mod tests {
             Message::StreamCancel(c) => assert_eq!(c.stream_id, id),
             other => panic!("expected StreamCancel, got {other:?}"),
         }
-        assert!(done_rx.try_recv().is_err(), "oversized stream must not complete");
+        assert!(
+            done_rx.try_recv().is_err(),
+            "oversized stream must not complete"
+        );
     }
 
     #[tokio::test]
@@ -579,11 +608,20 @@ mod tests {
         let (out_tx, mut _out_rx) = mpsc::channel::<Envelope>(8);
         let (done_tx, mut done_rx) = mpsc::channel::<Completed>(1);
         let mut eng = StreamEngine::new(out_tx, done_tx);
-        let id = eng.open_inbound(Compression::None, 100, meta("application/octet-stream"), Sink::Mem);
+        let id = eng.open_inbound(
+            Compression::None,
+            100,
+            meta("application/octet-stream"),
+            Sink::Mem,
+        );
         eng.on_data(id, vec![0u8; 50]).await; // 50 of a declared 100
-        eng.on_close(id, stream_close::Status::StreamStatusComplete).await;
+        eng.on_close(id, stream_close::Status::StreamStatusComplete)
+            .await;
         let res = tokio::time::timeout(Duration::from_millis(300), done_rx.recv()).await;
-        assert!(res.is_err(), "truncated stream must not be reported complete");
+        assert!(
+            res.is_err(),
+            "truncated stream must not be reported complete"
+        );
     }
 
     #[tokio::test]
@@ -593,7 +631,11 @@ mod tests {
         let mut eng = StreamEngine::new(out_tx, done_tx);
         eng.start_outbound(5, Source::Mem(vec![0u8; 200_000]), Compression::None);
         eng.start_outbound(5, Source::Mem(vec![1u8; 200_000]), Compression::None);
-        assert_eq!(eng.outbound.len(), 1, "duplicate stream_id must not spawn a second task");
+        assert_eq!(
+            eng.outbound.len(),
+            1,
+            "duplicate stream_id must not spawn a second task"
+        );
     }
 
     #[tokio::test]

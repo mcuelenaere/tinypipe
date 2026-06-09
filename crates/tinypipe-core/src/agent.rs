@@ -934,7 +934,10 @@ async fn handle_inbound(
                 supports_clipboard,
                 "peer Hello received; per-connection state reset"
             );
-            out_tx.send(transport::build_hello()).await.map_err(|_| ())?;
+            out_tx
+                .send(transport::build_hello())
+                .await
+                .map_err(|_| ())?;
         }
         envelope::Message::ClipboardOffer(offer) => {
             // Inlined reps are applied inside handle_offer; the rest come back

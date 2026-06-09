@@ -40,13 +40,11 @@ pub fn run() -> Result<()> {
 
     // Activate fires when the GApplication starts. We use it to construct
     // the tray + start the agent.
-    app.connect_activate(|app| {
-        match setup(app) {
-            Ok(()) => info!("tray initialised"),
-            Err(e) => {
-                warn!(error = %e, "tray setup failed; quitting");
-                app.quit();
-            }
+    app.connect_activate(|app| match setup(app) {
+        Ok(()) => info!("tray initialised"),
+        Err(e) => {
+            warn!(error = %e, "tray setup failed; quitting");
+            app.quit();
         }
     });
 

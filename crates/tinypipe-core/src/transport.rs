@@ -236,7 +236,9 @@ where
                 Message::Binary(bytes) => return Ok(Some(codec::decode_envelope(&bytes)?)),
                 Message::Close(frame) => {
                     let (code, reason) = frame
-                        .map(|CloseFrame { code, reason }| (Some(u16::from(code)), reason.to_string()))
+                        .map(|CloseFrame { code, reason }| {
+                            (Some(u16::from(code)), reason.to_string())
+                        })
                         .unwrap_or((None, String::new()));
                     debug!(?code, %reason, "peer closed WebSocket");
                     return Err(TransportError::Closed(code, reason));
@@ -503,11 +505,19 @@ mod tests {
         match env.message.as_ref().unwrap() {
             envelope::Message::Hello(h) => {
                 assert!(!h.user_agent.is_empty());
-                assert!(h.supported_features.contains(&(Feature::ClipboardV1 as i32)));
+                assert!(h
+                    .supported_features
+                    .contains(&(Feature::ClipboardV1 as i32)));
                 // NONE compression is mandatory; we also advertise the rest.
-                assert!(h.supported_compressions.contains(&(Compression::None as i32)));
-                assert!(h.supported_compressions.contains(&(Compression::Zstd as i32)));
-                assert!(h.supported_compressions.contains(&(Compression::Brotli as i32)));
+                assert!(h
+                    .supported_compressions
+                    .contains(&(Compression::None as i32)));
+                assert!(h
+                    .supported_compressions
+                    .contains(&(Compression::Zstd as i32)));
+                assert!(h
+                    .supported_compressions
+                    .contains(&(Compression::Brotli as i32)));
             }
             _ => panic!("expected Hello envelope"),
         }
