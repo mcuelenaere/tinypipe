@@ -254,8 +254,12 @@ fn status_tip(kind: &AgentStateKind) -> String {
 fn load_tray_icon() -> Option<Icon> {
     const PNG: &[u8] = include_bytes!("../../../assets/icons/hicolor/64x64/apps/app.tinypipe.png");
 
-    let mut reader = png::Decoder::new(PNG).read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    // png 0.18 wants BufRead + Seek (hence the Cursor) and returns the
+    // output size as an Option (overflow guard).
+    let mut reader = png::Decoder::new(std::io::Cursor::new(PNG))
+        .read_info()
+        .ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
     if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
         return None;

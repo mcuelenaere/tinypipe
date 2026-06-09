@@ -44,15 +44,16 @@ use tracing::{debug, info, warn};
 use tinypipe_core::{is_usb_link_local, Candidate};
 
 use windows::{
-    core::{Interface, Result as WinResult, GUID, HSTRING},
+    core::{Interface, Ref, Result as WinResult, GUID, HSTRING},
     Devices::Enumeration::{DeviceInformation, DeviceInformationKind, DeviceWatcher},
-    Foundation::{Collections::IIterable, IPropertyValue, IReference, TypedEventHandler},
+    Foundation::{IPropertyValue, IReference, TypedEventHandler},
     Win32::{
         NetworkManagement::IpHelper::{ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToIndex},
         NetworkManagement::Ndis::NET_LUID_LH,
         System::Com::{CoInitializeEx, COINIT_MULTITHREADED},
     },
 };
+use windows_collections::{IIterable, IMapView};
 
 /// AQS filter targeting `_jetkvm-agent._tcp.local` mDNS services.
 ///
@@ -105,14 +106,12 @@ fn run(tx: mpsc::Sender<Candidate>) -> WinResult<()> {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 
-    // Build the additional-properties iterable. The windows crate 0.58
-    // exposes a `TryFrom<Vec<T::Default>>` impl on `IIterable<T>`; for
-    // `HSTRING` (which is a `CloneType`), `T::Default == T`, so a plain
-    // `Vec<HSTRING>` round-trips. The impl never actually returns Err
-    // (just wraps the Vec in a stock `IVectorView`); `.unwrap()` is
-    // safe.
+    // Build the additional-properties iterable. windows-collections exposes
+    // `From<Vec<T::Default>>` on `IIterable<T>`; for `HSTRING` (a
+    // `CloneType`), `T::Default == T`, so a plain `Vec<HSTRING>` wraps
+    // straight into a stock `IVectorView`.
     let prop_hstrings: Vec<HSTRING> = PROPERTY_KEYS.iter().map(|s| HSTRING::from(*s)).collect();
-    let prop_iter: IIterable<HSTRING> = IIterable::<HSTRING>::try_from(prop_hstrings).unwrap();
+    let prop_iter: IIterable<HSTRING> = IIterable::from(prop_hstrings);
 
     let watcher = DeviceInformation::CreateWatcherWithKindAqsFilterAndAdditionalProperties(
         &HSTRING::from(AQS_FILTER),
@@ -122,8 +121,8 @@ fn run(tx: mpsc::Sender<Candidate>) -> WinResult<()> {
 
     let tx_for_added = tx.clone();
     watcher.Added(&TypedEventHandler::new(
-        move |_: &Option<DeviceWatcher>, info: &Option<DeviceInformation>| -> WinResult<()> {
-            if let Some(info) = info {
+        move |_: Ref<'_, DeviceWatcher>, info: Ref<'_, DeviceInformation>| -> WinResult<()> {
+            if let Some(info) = info.as_ref() {
                 if let Err(e) = handle_added(info, &tx_for_added) {
                     warn!(error = ?e, "WinRT mDNS handle_added failed");
                 }
@@ -133,7 +132,7 @@ fn run(tx: mpsc::Sender<Candidate>) -> WinResult<()> {
     ))?;
 
     watcher.Stopped(&TypedEventHandler::new(
-        |_: &Option<DeviceWatcher>, _: &Option<windows::core::IInspectable>| -> WinResult<()> {
+        |_: Ref<'_, DeviceWatcher>, _: Ref<'_, windows::core::IInspectable>| -> WinResult<()> {
             info!("WinRT mDNS watcher stopped");
             Ok(())
         },
@@ -229,7 +228,7 @@ fn handle_added(info: &DeviceInformation, tx: &mpsc::Sender<Candidate>) -> WinRe
 /// `IMapView<HSTRING, IInspectable>`. Returns `None` if the key is
 /// missing OR present-but-not-a-uint16.
 fn lookup_uint16(
-    props: &windows::Foundation::Collections::IMapView<HSTRING, windows::core::IInspectable>,
+    props: &IMapView<HSTRING, windows::core::IInspectable>,
     key: &str,
 ) -> WinResult<Option<u16>> {
     let key_hstring = HSTRING::from(key);
@@ -259,7 +258,7 @@ fn lookup_uint16(
 /// Look up a `string[]` property. Returns an empty vec on missing key,
 /// non-string-array property, or empty array.
 fn lookup_string_array(
-    props: &windows::Foundation::Collections::IMapView<HSTRING, windows::core::IInspectable>,
+    props: &IMapView<HSTRING, windows::core::IInspectable>,
     key: &str,
 ) -> WinResult<Vec<String>> {
     let key_hstring = HSTRING::from(key);
@@ -279,7 +278,7 @@ fn lookup_string_array(
 
 /// Look up a GUID property (e.g. `System.Devices.Dnssd.NetworkAdapterId`).
 fn lookup_guid(
-    props: &windows::Foundation::Collections::IMapView<HSTRING, windows::core::IInspectable>,
+    props: &IMapView<HSTRING, windows::core::IInspectable>,
     key: &str,
 ) -> WinResult<Option<GUID>> {
     let key_hstring = HSTRING::from(key);

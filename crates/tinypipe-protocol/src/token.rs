@@ -24,7 +24,7 @@ pub enum TokenError {
 /// Returns the raw bytes and their RFC 4648 base32 (no-padding) string form.
 pub fn generate_token() -> Result<([u8; TOKEN_LEN], String), TokenError> {
     let mut raw = [0u8; TOKEN_LEN];
-    getrandom::getrandom(&mut raw).map_err(|_| TokenError::Random)?;
+    getrandom::fill(&mut raw).map_err(|_| TokenError::Random)?;
     let encoded = BASE32_NOPAD.encode(&raw);
     Ok((raw, encoded))
 }

@@ -2,5 +2,13 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended"
+  ],
+  "packageRules": [
+    {
+      "description": "keyring v4 is upstream's CLI/sample crate, not a library — they explicitly say not to upgrade v3 apps to it. The real migration is keyring-core + per-platform store crates; stay on v3 until we do that.",
+      "matchPackageNames": ["keyring"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    }
   ]
 }

@@ -33,7 +33,11 @@ native-windows-derive = "1.0"
 # service, ALF-equivalent firewall-friendly) plus the Win32 IpHelper bits
 # we need to map an adapter GUID to a POSIX-style scope id for the
 # outbound `fe80::xxx` connect.
-windows = { version = "0.58", features = [
+# The `IIterable::try_from(Vec<T::Default>)` extension impl (used to hand a
+# Rust `Vec<HSTRING>` to `DeviceInformation::CreateWatcher…`) comes from the
+# windows-collections companion crate since 0.60 — no `implement` feature
+# needed anymore.
+windows = { version = "0.62", features = [
     "Devices_Enumeration",
     "Foundation",
     "Foundation_Collections",
@@ -41,12 +45,10 @@ windows = { version = "0.58", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_System_Com",
-    # Gates the `IIterable::try_from(Vec<T::Default>)` extension impl —
-    # the easiest way to hand a Rust `Vec<HSTRING>` into WinRT APIs that
-    # take `IIterable<HSTRING>` (e.g. the additional-properties iterable
-    # passed to `DeviceInformation::CreateWatcher…`).
-    "implement",
 ] }
+# WinRT generic collections (IIterable, IMapView) live here since windows
+# 0.60 split them out; version tracks what the windows crate itself uses.
+windows-collections = "0.3"
 # Just `mpsc::{Sender,Receiver}<Candidate>` for handing browsed
 # instances to `Agent::start_with`. tinypipe-core already pulls in the
 # full tokio crate transitively; `sync` is the minimum we need here.
@@ -58,4 +60,4 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 # (it builds cross-platform and only shells out to a resource compiler when the
 # windows branch actually runs).
 [build-dependencies]
-embed-resource = "2"
+embed-resource = "3"

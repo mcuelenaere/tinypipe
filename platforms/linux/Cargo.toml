@@ -50,7 +50,7 @@ async-channel = "2"
 # Decode the compile-time-embedded tray PNG into RGBA for the SNI IconPixmap
 # property. assets/generate-icons.sh emits straight RGBA8, so the plain
 # decode path suffices.
-png = "0.17"
+png = "0.18"
 
 # ---------------------------------------------------------------------------
 # Packaging metadata. Asset *source* paths are resolved differently by the two

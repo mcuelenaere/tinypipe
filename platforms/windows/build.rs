@@ -9,6 +9,11 @@
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         // resources/tinypipe.rc → id 1 ICON tinypipe.ico (see that file).
-        embed_resource::compile("resources/tinypipe.rc", embed_resource::NONE);
+        // manifest_optional: the icon is cosmetic, so a host without a
+        // resource compiler (e.g. cross `cargo check` from macOS) still
+        // builds; only a real compile *failure* is fatal.
+        embed_resource::compile("resources/tinypipe.rc", embed_resource::NONE)
+            .manifest_optional()
+            .expect("embedding resources/tinypipe.rc failed");
     }
 }

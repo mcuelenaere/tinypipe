@@ -14,7 +14,7 @@
 use std::env;
 use std::path::PathBuf;
 
-use auto_launch::{AutoLaunch, AutoLaunchBuilder};
+use auto_launch::{AutoLaunch, AutoLaunchBuilder, MacOSLaunchMode};
 use thiserror::Error;
 
 /// Display name registered with the OS. Shows up in macOS Login Items / Linux
@@ -51,8 +51,10 @@ fn descriptor() -> Result<AutoLaunch, AutostartError> {
         .set_app_name(APP_NAME)
         .set_app_path(exe_str)
         // macOS: use a LaunchAgent (persistent, survives reboots) instead of
-        // an AppleScript Login Item.
-        .set_use_launch_agent(true)
+        // an AppleScript Login Item. auto-launch 0.6 also offers
+        // MacOSLaunchMode::SMAppService (macOS 13+) — the polished System
+        // Settings entry mentioned in the module docs — if we want it later.
+        .set_macos_launch_mode(MacOSLaunchMode::LaunchAgent)
         .set_args(&[] as &[&str])
         .build()
         .map_err(AutostartError::from)

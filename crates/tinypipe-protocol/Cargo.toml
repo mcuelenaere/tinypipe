@@ -10,9 +10,9 @@ build = "build.rs"
 
 [dependencies]
 data-encoding = "2"
-thiserror = "1"
-getrandom = "0.2"
-prost = "0.13"
+thiserror = "2"
+getrandom = "0.4"
+prost = "0.14"
 
 [build-dependencies]
-prost-build = "0.13"
+prost-build = "0.14"
