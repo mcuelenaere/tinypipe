@@ -12,6 +12,11 @@ name: release
 #                                  ID signing + notarization later)
 #   Windows  tinypipe-<ver>.msi   (WiX; SignPath-signed when configured)
 #   Linux    *.deb + *.rpm        (cargo-deb / cargo-generate-rpm)
+#
+# Every shipped binary is stripped; the symbols are published alongside as
+# separate release assets (macOS .dSYM.zip, Linux .debug, Windows .pdb) so
+# bug-report backtraces can be symbolicated after the fact — by us, or by a
+# user who downloads the matching symbol file.
 
 on:
   push:
@@ -28,6 +33,12 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Emit line-table debug info in release builds — enough to symbolicate
+  # backtraces with file:line. It never reaches users: each platform splits
+  # it into a symbol artifact (dSYM / .debug / .pdb) and ships stripped
+  # binaries. MSVC keeps it out-of-binary (PDB) by design; this flag is what
+  # makes the PDB exist at all.
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
 
 jobs:
   # ---- Resolve the release version + assert the repo agrees with the tag ----
@@ -76,10 +87,22 @@ jobs:
         # place; export MACOS_DEVELOPER_ID / APPLE_* here (from secrets) to
         # enable them with no other change. See build-app.sh.
         run: ./platforms/macos/scripts/build-app.sh --dmg
+      - name: Zip dSYM
+        # build-app.sh extracts the dSYM (Swift + Rust DWARF) before stripping
+        # the app binary. ditto-zip to survive artifact/release upload — a
+        # .dSYM is a bundle directory.
+        run: |
+          ditto -c -k --keepParent platforms/macos/dist/TinypipeApp.dSYM \
+            "TinypipeApp-${{ needs.prepare.outputs.version }}.dSYM.zip"
       - uses: actions/upload-artifact@v7
         with:
           name: dist-macos
           path: platforms/macos/dist/Tinypipe-*.dmg
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-macos-symbols
+          path: TinypipeApp-*.dSYM.zip
           if-no-files-found: error
 
   # ----------------------------- Windows .msi -------------------------------
@@ -152,6 +175,20 @@ jobs:
           name: dist-windows
           path: dist/*.msi
           if-no-files-found: error
+      - name: Stage PDB
+        # MSVC keeps debug info out of the exe (the MSI ships it symbol-free
+        # already); publish the PDB so crash addresses can be resolved later.
+        # rustc names it after the crate with hyphens mapped to underscores.
+        shell: bash
+        run: |
+          mkdir -p symbols
+          cp target/release/tinypipe_windows.pdb \
+            "symbols/tinypipe-${{ needs.prepare.outputs.version }}-x86_64.pdb"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-windows-symbols
+          path: symbols/*.pdb
+          if-no-files-found: error
 
   # -------------------------- Linux .deb + .rpm -----------------------------
   linux:
@@ -176,8 +213,15 @@ jobs:
         run: cargo install cargo-deb cargo-generate-rpm --locked
       - name: Build release binary
         run: cargo build --locked --release -p tinypipe-linux
-      - name: Strip
-        run: strip target/release/tinypipe-linux
+      - name: Split debug symbols + strip
+        # Keep the DWARF in a standalone .debug file before stripping the
+        # shipped binary. gdb/addr2line correlate the two via the GNU
+        # build-id; the debuglink makes it work from a plain filename too.
+        run: |
+          debug="tinypipe-linux-${{ needs.prepare.outputs.version }}-x86_64.debug"
+          objcopy --only-keep-debug target/release/tinypipe-linux "$debug"
+          strip target/release/tinypipe-linux
+          objcopy --add-gnu-debuglink="$debug" target/release/tinypipe-linux
       - name: Build .deb
         run: cargo deb -p tinypipe-linux --no-build --no-strip
       - name: Build .rpm
@@ -191,6 +235,11 @@ jobs:
           path: |
             target/debian/*.deb
             target/generate-rpm/*.rpm
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-linux-symbols
+          path: "*.debug"
           if-no-files-found: error
 
   # --------------------- Publish the GitHub Release -------------------------

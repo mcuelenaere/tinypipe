@@ -83,8 +83,21 @@ mkdir -p "$DIST"
 rm -rf "$APP_DST"
 cp -R "$APP_SRC" "$APP_DST"
 
+# Extract the debug symbols, then strip the shipped binary. dsymutil links
+# the DWARF referenced by the binary's debug map — the Swift objects plus
+# the Rust staticlib (which carries line tables when the build ran with
+# CARGO_PROFILE_RELEASE_DEBUG, as the release workflow sets) — into a
+# standalone .dSYM that CI publishes for post-hoc symbolication. Must stay
+# ahead of the codesign below: strip invalidates signatures.
+APP_BIN="$APP_DST/Contents/MacOS/TinypipeApp"
+echo "==> Extracting dSYM and stripping $APP_BIN"
+rm -rf "$DIST/TinypipeApp.dSYM"
+dsymutil "$APP_BIN" -o "$DIST/TinypipeApp.dSYM"
+strip "$APP_BIN"
+
 # Re-codesign the copy so its embedded xcframework + dylibs stay valid
-# under the new path. Ad-hoc only; safe to no-op if codesign isn't on PATH.
+# under the new path (and to re-seal the stripped binary). Ad-hoc only;
+# safe to no-op if codesign isn't on PATH.
 if command -v codesign >/dev/null 2>&1; then
     codesign --force --deep --sign - "$APP_DST" >/dev/null
 fi
