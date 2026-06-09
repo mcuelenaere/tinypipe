@@ -9,9 +9,10 @@
     $(var.Version)            installer version (the crate's package version)
     $(var.CargoTargetBinDir)  absolute dir holding the built .exe
 
-  The product/ARP icon is read from resources\tinypipe.ico relative to the
-  crate root (cargo-wix runs candle from the package directory). That same
-  .ico is embedded into the exe by build.rs.
+  The product/ARP icon is resources\tinypipe.ico, anchored to this file via
+  $(sys.SOURCEFILEDIR) — candle/light resolve bare relative paths against
+  their CWD (the `cargo wix` invocation directory, the repo root in CI), not
+  against the .wxs. That same .ico is embedded into the exe by build.rs.
 
   perMachine install → Program Files + a Start-Menu shortcut. Autostart is
   handled by the app at runtime (auto-launch crate), not the installer.
@@ -86,7 +87,7 @@
         </Feature>
 
         <!-- Add/Remove Programs presentation -->
-        <Icon Id="ProductICO" SourceFile="resources\tinypipe.ico"/>
+        <Icon Id="ProductICO" SourceFile="$(sys.SOURCEFILEDIR)..\resources\tinypipe.ico"/>
         <Property Id="ARPPRODUCTICON" Value="ProductICO"/>
         <Property Id="ARPNOREPAIR" Value="1" Secure="yes"/>
     </Product>
