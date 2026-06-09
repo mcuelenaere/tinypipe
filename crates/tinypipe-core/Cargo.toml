@@ -14,7 +14,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "1"
 clipboard-rs = "0.3"
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
-auto-launch = "0.5"
+auto-launch = "0.6"
 data-encoding = "2"
 # Async runtime for discovery / transport. `full` is overkill in unit tests
 # but the binaries pull it in regardless, so we don't bother slimming.
