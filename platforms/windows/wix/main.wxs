@@ -70,8 +70,14 @@
                         Target="[APPLICATIONFOLDER]tinypipe-windows.exe"
                         WorkingDirectory="APPLICATIONFOLDER"
                         Icon="ProductICO"/>
+                    <!-- HKCU, not HKMU: ICE57 ignores ALLUSERS and rejects the
+                         ambiguous HKMU root for a component that also carries
+                         a non-advertised shortcut (wixtoolset/issues#2433).
+                         HKCU is the canonical WiX pattern; the marker value
+                         lands in the installing user's hive and may linger if
+                         a different user uninstalls — harmless. -->
                     <RegistryValue
-                        Root="HKMU"
+                        Root="HKCU"
                         Key="Software\tinypipe"
                         Name="installed"
                         Type="integer"
