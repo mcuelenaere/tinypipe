@@ -146,12 +146,3 @@ jobs:
         run: cargo clippy --locked -p tinypipe-macos-ffi --all-targets
       - name: Build TinypipeApp.app
         run: ./platforms/macos/scripts/build-app.sh
-      # upload-artifact strips file permissions and symlinks, which breaks
-      # .app bundles — ditto-zip first to preserve them.
-      - name: Zip .app
-        run: ditto -c -k --keepParent platforms/macos/dist/TinypipeApp.app TinypipeApp.zip
-      - uses: actions/upload-artifact@v7
-        with:
-          name: TinypipeApp-adhoc
-          path: TinypipeApp.zip
-          retention-days: 7
