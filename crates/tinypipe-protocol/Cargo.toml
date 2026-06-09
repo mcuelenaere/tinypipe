@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "tinypipe wire-protocol primitives for the JetKVM clipboard relay (prost-generated Envelope, token, MIME helpers)."
+description = "tinypipe wire-protocol primitives for the KVM clipboard relay (prost-generated Envelope, token, MIME helpers)."
 build = "build.rs"
 
 [dependencies]

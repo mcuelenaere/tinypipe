@@ -30,7 +30,7 @@ Right-click the tray icon to see the menu.
 - **A StatusNotifierItem host** — the desktop component (`StatusNotifierWatcher` on the session bus) that displays SNI tray icons. Without one the agent still runs; the icon appears as soon as a host comes online.
   - **GNOME** does **not** ship SNI support by default. Install [`gnome-shell-extension-appindicator`](https://extensions.gnome.org/extension/615/appindicator-support/) (sometimes packaged as `gnome-shell-extension-appindicator` or `gnome-shell-extensions-appindicator-support`) and enable it. Without the extension the agent runs but the icon is invisible.
   - KDE Plasma, Cinnamon, Xfce, Budgie, sway with `waybar`'s `tray` module, etc. all host SNI icons natively.
-- **No udev rule needed.** The JetKVM appears as a USB CDC-NCM Ethernet device — the kernel auto-configures it as `usb0` (or `enpXsY` on systemd-named distros) with an IPv6 link-local address via standard SLAAC.
+- **No udev rule needed.** The KVM device appears as a USB CDC-NCM Ethernet device — the kernel auto-configures it as `usb0` (or `enpXsY` on systemd-named distros) with an IPv6 link-local address via standard SLAAC.
 
 ## Wayland clipboard support
 

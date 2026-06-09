@@ -1,8 +1,8 @@
 //! Pairing token: 32 raw bytes, displayed as RFC 4648 base32 without padding
 //! (52 characters). Decoding is case-insensitive and tolerates hyphens.
 //!
-//! Mirrors the JetKVM Go reference at
-//! `internal/clipboard/token.go` (worktree `claude/affectionate-lederberg-d93701`).
+//! Matches the token format of the original device-side Go implementation
+//! (the JetKVM fork's `internal/clipboard/token.go`).
 
 use data_encoding::BASE32_NOPAD;
 use thiserror::Error;

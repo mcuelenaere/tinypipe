@@ -1,6 +1,6 @@
 //! tinypipe-core: the agent runtime.
 //!
-//! Owns the host-side I/O for the JetKVM clipboard channel: discovery on
+//! Owns the host-side I/O for the KVM clipboard channel: discovery on
 //! IPv6 link-local, the TLS-WebSocket transport, the `Envelope` state
 //! machine, the clipboard bridge + offer/request driver, the OS keychain
 //! token store, and the autostart plumbing.

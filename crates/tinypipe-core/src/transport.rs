@@ -1,4 +1,4 @@
-//! TLS WebSocket transport to a JetKVM relay candidate.
+//! TLS WebSocket transport to a KVM relay candidate.
 //!
 //! Lifecycle:
 //!
@@ -23,7 +23,7 @@
 //!
 //! - [`TransportError::Unauthorized`] (`401`) → `Pairing`, clear cached token.
 //! - [`TransportError::Forbidden`] (`403`) → `Absent`, clipboard_sync is off
-//!   on the JetKVM.
+//!   on the device.
 //! - [`TransportError::ServiceUnavailable`] (`503`) → retry shortly; listener
 //!   not yet bound.
 //! - [`TransportError::Closed`] with a peer close code → see the spec for the
@@ -55,7 +55,7 @@ use tinypipe_protocol::{codec, v1::Envelope};
 
 use crate::discovery::Candidate;
 
-/// Token-display format expected by the relay. The JetKVM UI shows the token
+/// Token-display format expected by the relay. The device's UI shows the token
 /// hyphen-grouped 5+5+…+6 for readability; the relay accepts either form
 /// thanks to `DecodeToken`, but we send the grouped form so logs match.
 fn token_to_header(token: &[u8; 32]) -> String {
@@ -73,7 +73,7 @@ pub enum TransportError {
     Handshake(String),
     #[error("ws upgrade returned 401 Unauthorized (token rejected)")]
     Unauthorized,
-    #[error("ws upgrade returned 403 Forbidden (clipboard_sync disabled on JetKVM)")]
+    #[error("ws upgrade returned 403 Forbidden (clipboard_sync disabled on the KVM device)")]
     Forbidden,
     #[error("ws upgrade returned 503 Service Unavailable (listener not ready)")]
     ServiceUnavailable,
@@ -87,7 +87,7 @@ pub enum TransportError {
     Closed(Option<u16>, String),
 }
 
-/// Capabilities the peer (JetKVM) advertised in its `Hello`. Used by
+/// Capabilities the peer (the KVM client) advertised in its `Hello`. Used by
 /// outbound senders to pick a compatible compression and to decide whether
 /// clipboard sync is offered at all.
 #[derive(Clone, Debug, Default)]
@@ -104,7 +104,7 @@ impl PeerCapabilities {
     }
 }
 
-/// A connected WebSocket to the JetKVM relay. The caller drives the
+/// A connected WebSocket to the KVM relay. The caller drives the
 /// protocol from here on by calling [`Connection::send_envelope`] and
 /// awaiting [`Connection::next_envelope`]. The peer's Hello arrives as
 /// an ordinary inbound envelope — the session loop hands it to
@@ -347,7 +347,7 @@ pub async fn open(candidate: &Candidate, token: &[u8; 32]) -> Result<Connection,
 }
 
 /// Build a rustls `ClientConfig` with cert verification disabled. Suitable
-/// for the JetKVM relay since USB is point-to-point and the pairing token
+/// for the KVM relay since USB is point-to-point and the pairing token
 /// is the actual authenticator.
 fn rustls_client_config_insecure() -> ClientConfig {
     let provider = rustls::crypto::ring::default_provider();

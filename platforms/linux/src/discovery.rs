@@ -1,4 +1,4 @@
-//! In-process mDNS browser for `_jetkvm-agent._tcp.local`.
+//! In-process mDNS browser for `_tinypipe-relay._tcp.local`.
 //!
 //! Linux-specific because the dep (`mdns-sd`) lives in this crate's
 //! Cargo manifest only — `tinypipe-core` deliberately doesn't pull in
@@ -15,7 +15,7 @@
 //!
 //! Runs on a dedicated `std::thread` (no tokio runtime needed — the
 //! `mdns-sd` crate uses internal threads + `flume` channels). Each
-//! browsed `_jetkvm-agent._tcp` service that resolves with a valid TXT
+//! browsed `_tinypipe-relay._tcp` service that resolves with a valid TXT
 //! schema and a link-local IPv6 address gets pushed into a
 //! `tokio::sync::mpsc::Sender<Candidate>` for the agent supervisor.
 
@@ -27,9 +27,9 @@ use tracing::{debug, info, trace, warn};
 
 use tinypipe_core::{is_usb_link_local, Candidate};
 
-/// The Bonjour service type JetKVM advertises for its agent endpoint.
-/// Mirrors the macOS Swift browser's string.
-const SERVICE_TYPE: &str = "_jetkvm-agent._tcp.local.";
+/// The Bonjour service type the KVM device advertises for its relay
+/// endpoint. Mirrors the macOS Swift browser's string.
+const SERVICE_TYPE: &str = "_tinypipe-relay._tcp.local.";
 
 /// Channel capacity into the supervisor. Per-iteration browser bursts
 /// shouldn't exceed this; `try_send` drops on overflow rather than

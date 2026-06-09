@@ -10,7 +10,7 @@
   Replace this file with a real design when one exists; packaging metadata
   references the produced rasters, not this SVG directly.
 
-  Motif: two endpoints (host + JetKVM) joined by an elbow pipe — "tinypipe".
+  Motif: two endpoints (host + KVM device) joined by an elbow pipe — "tinypipe".
   Shapes are fills only (no stroked paths) so even minimal SVG renderers
   rasterize it faithfully.
 -->

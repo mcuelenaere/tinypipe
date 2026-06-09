@@ -2,10 +2,10 @@
 Type=Application
 Name=tinypipe
 GenericName=Clipboard Sync Agent
-Comment=Mirror your clipboard with a JetKVM device over USB
+Comment=Mirror your clipboard with a KVM device over USB
 Exec=tinypipe-linux
 Icon=app.tinypipe
 Terminal=false
 Categories=Utility;Network;
-Keywords=clipboard;jetkvm;kvm;sync;remote;
+Keywords=clipboard;kvm;sync;remote;
 StartupNotify=false

@@ -1,6 +1,6 @@
 //
 //  Discovery.swift
-//  Bonjour/mDNS browser for `_jetkvm-agent._tcp.local`.
+//  Bonjour/mDNS browser for `_tinypipe-relay._tcp.local`.
 //
 //  Uses the lower-level DNS-SD C API (`Darwin.dnssd`) directly rather
 //  than `NWBrowser`. Reasons:
@@ -12,7 +12,7 @@
 //    TXT records via three direct callbacks (`Browse → Resolve →
 //    GetAddrInfo`). `NWBrowser` only surfaces a service endpoint; to
 //    get the IP you have to actually `NWConnection` to it, which
-//    means a real TCP SYN to the JetKVM every discovery round.
+//    means a real TCP SYN to the KVM device every discovery round.
 //  - Resolved candidates are pushed across the FFI to the Rust agent
 //    via `AgentHandle.addCandidate(scope_id:peer:device_id:port:)`.
 //
@@ -30,7 +30,7 @@ import os
 ///   log stream --predicate 'subsystem == "app.tinypipe"' --level debug
 private let discoveryLog = Logger(subsystem: "app.tinypipe", category: "discovery")
 
-/// Browses for JetKVM agent endpoints and pushes each resolved instance
+/// Browses for KVM relay endpoints and pushes each resolved instance
 /// into the Rust supervisor. Owned by `AgentObservable`. Lifecycle:
 ///
 /// 1. `init(agent:)` stores a strong reference to `AgentHandle` —
@@ -42,11 +42,11 @@ private let discoveryLog = Logger(subsystem: "app.tinypipe", category: "discover
 ///    Resolve / GetAddrInfo and waits for the queue to quiesce before
 ///    returning, so AgentHandle can be safely destroyed afterwards.
 public final class Discovery {
-    /// Bonjour service type the JetKVM responder publishes the agent
+    /// Bonjour service type the KVM device publishes the relay
     /// endpoint under. The instance name carries the device_id; the
     /// TXT records carry `device_id` (redundantly, for parsing) and
     /// `protocol_version`.
-    private static let serviceType = "_jetkvm-agent._tcp"
+    private static let serviceType = "_tinypipe-relay._tcp"
     private static let serviceDomain = "local."
 
     private let agent: AgentHandle

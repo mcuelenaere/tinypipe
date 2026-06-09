@@ -1,10 +1,10 @@
-//! tinypipe-protocol: shared wire-protocol primitives for the JetKVM
-//! clipboard relay.
+//! tinypipe-protocol: shared wire-protocol primitives for the tinypipe
+//! clipboard relay protocol.
 //!
 //! ## Layout
 //!
 //! - [`v1`] — `prost`-generated types from `proto/agent.proto` (the
-//!   authoritative schema; vendored from the JetKVM repo).
+//!   authoritative schema; device-side implementations vendor it).
 //! - [`codec`] — thin `Envelope::encode` / `decode_envelope` helpers around
 //!   `prost::Message`.
 //! - [`mime`] — W3C Async Clipboard API MIME allow-list (`text/plain[;…]`,
@@ -19,14 +19,14 @@
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
-/// `prost`-generated proto3 types. Matches the `package jetkvm.agent.v1;` in
+/// `prost`-generated proto3 types. Matches the `package tinypipe.v1;` in
 /// `proto/agent.proto`.
 pub mod v1 {
     // The generated module name comes from the proto's `package` declaration:
-    // `jetkvm.agent.v1` → `jetkvm.agent.v1.rs`. Include it under our `v1`
-    // module so callers say `tinypipe_protocol::v1::Envelope` instead of the
-    // verbose `jetkvm::agent::v1::Envelope`.
-    include!(concat!(env!("OUT_DIR"), "/jetkvm.agent.v1.rs"));
+    // `tinypipe.v1` → `tinypipe.v1.rs`. Include it under our `v1` module so
+    // callers say `tinypipe_protocol::v1::Envelope` instead of the verbose
+    // `tinypipe::v1::Envelope`.
+    include!(concat!(env!("OUT_DIR"), "/tinypipe.v1.rs"));
 }
 
 pub mod codec;

@@ -1,14 +1,14 @@
-//! Smoke test for the JetKVM clipboard relay.
+//! Smoke test for the KVM clipboard relay.
 //!
 //! ```text
-//! # First-time pair (token from JetKVM web UI → stored in OS keychain):
+//! # First-time pair (token from the KVM's web UI → stored in OS keychain):
 //! cargo run -p tinypipe-core --example smoke -- \
 //!     --token AAAAA-BBBBB-CCCCC-DDDDD-...
 //!
 //! # Subsequent runs reuse the cached token from the keychain.
 //! cargo run -p tinypipe-core --example smoke
 //!
-//! # Skip discovery and point at one specific JetKVM:
+//! # Skip discovery and point at one specific device:
 //! cargo run -p tinypipe-core --example smoke -- \
 //!     --target fe80::02ab:cdff:fe12:3456%en7
 //!
@@ -29,7 +29,7 @@
 //! Set `RUST_LOG=tinypipe_core=debug,smoke=debug` for verbose tracing.
 //!
 //! TLS verification is intentionally disabled — USB is point-to-point and
-//! the pairing token authenticates the JetKVM.
+//! the pairing token authenticates the KVM device.
 
 use std::net::Ipv6Addr;
 use std::path::PathBuf;
@@ -71,15 +71,15 @@ fn scope_id_for(interface: &str) -> Option<u32> {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "smoke", about = "tinypipe JetKVM relay smoke test")]
+#[command(name = "smoke", about = "tinypipe KVM relay smoke test")]
 struct Args {
-    /// Base32 pairing token from the JetKVM web UI. Stored in the OS
+    /// Base32 pairing token from the KVM's web UI. Stored in the OS
     /// keychain for future runs.
     #[arg(long)]
     token: Option<String>,
 
     /// On first AUTHENTICATED, copy this text to the OS clipboard so the
-    /// agent offers it to the JetKVM.
+    /// agent offers it to the KVM device.
     #[arg(long)]
     send_text: Option<String>,
 
@@ -162,7 +162,7 @@ fn real_main() -> Result<()> {
             let scope_id = scope_id_for(iface)
                 .ok_or_else(|| anyhow::anyhow!("no interface named {iface:?} on this host"))?;
             // Pre-load the channel with one candidate, then keep re-sending
-            // every 5 s (matching the JetKVM beacon cadence) so the
+            // every 5 s (matching the device beacon cadence) so the
             // supervisor can reconnect after a session drops without us
             // needing to relaunch the smoke binary.
             let (tx, rx) = tokio::sync::mpsc::channel::<Candidate>(2);

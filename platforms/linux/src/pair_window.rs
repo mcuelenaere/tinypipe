@@ -1,6 +1,6 @@
-//! Pair-with-JetKVM window: a GTK4 `Entry` for the 52-char base32 token
+//! Pair-with-KVM window: a GTK4 `Entry` for the 52-char base32 token
 //! plus Submit / Cancel. The entry MUST have keyboard focus while the
-//! JetKVM types its token; we `grab_focus()` on show.
+//! KVM device types its token; we `grab_focus()` on show.
 
 use std::rc::Rc;
 
@@ -28,7 +28,7 @@ pub fn show(app: &Application, agent: Rc<Agent>) {
     vbox.set_margin_end(20);
 
     let title = Label::builder()
-        .label("Pair with JetKVM")
+        .label("Pair with KVM device")
         .xalign(0.0)
         .build();
     title.add_css_class("title-2");
@@ -36,7 +36,7 @@ pub fn show(app: &Application, agent: Rc<Agent>) {
 
     let instruction = Label::builder()
         .label(
-            "Click \"Type token to host\" on the JetKVM web UI, or paste the 52-character token below.",
+            "Click \"Type token to host\" on your KVM device's web UI, or paste the 52-character token below.",
         )
         .xalign(0.0)
         .wrap(true)
@@ -100,7 +100,7 @@ pub fn show(app: &Application, agent: Rc<Agent>) {
         });
     }
 
-    // Focus the entry on first show so JetKVM-typed keystrokes land here.
+    // Focus the entry on first show so device-typed keystrokes land here.
     {
         let entry = entry.clone();
         window.connect_show(move |_| {

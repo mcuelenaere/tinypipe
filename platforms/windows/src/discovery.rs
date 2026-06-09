@@ -1,4 +1,4 @@
-//! WinRT-backed mDNS browser for `_jetkvm-agent._tcp.local`.
+//! WinRT-backed mDNS browser for `_tinypipe-relay._tcp.local`.
 //!
 //! Windows-specific because the `windows` crate dep lives in this
 //! crate's manifest only — `tinypipe-core` deliberately doesn't pull in
@@ -18,7 +18,7 @@
 //! `Windows.Devices.Enumeration.DeviceInformation.CreateWatcher(...)`
 //! with an AQS query filtering on
 //! `System.Devices.AepService.ProtocolId={...DNS-SD GUID...} AND
-//! System.Devices.Dnssd.ServiceName="_jetkvm-agent._tcp"`. Each
+//! System.Devices.Dnssd.ServiceName="_tinypipe-relay._tcp"`. Each
 //! discovered `DeviceInformation` carries the requested DNS-SD
 //! property set (host, port, TXT, IP list, adapter GUID), pulled out
 //! via `IPropertyValue` casts.
@@ -55,7 +55,7 @@ use windows::{
 };
 use windows_collections::{IIterable, IMapView};
 
-/// AQS filter targeting `_jetkvm-agent._tcp.local` mDNS services.
+/// AQS filter targeting `_tinypipe-relay._tcp.local` mDNS services.
 ///
 /// The GUID `{4526e8c1-8aac-4153-9b16-55e86ada0e54}` is the well-known
 /// `System.Devices.AepService.ProtocolId` for DNS-SD over mDNS — see
@@ -63,7 +63,7 @@ use windows_collections::{IIterable, IMapView};
 const AQS_FILTER: &str = "System.Devices.AepService.ProtocolId:=\
     {4526e8c1-8aac-4153-9b16-55e86ada0e54} \
     AND System.Devices.Dnssd.Domain:=\"local\" \
-    AND System.Devices.Dnssd.ServiceName:=\"_jetkvm-agent._tcp\"";
+    AND System.Devices.Dnssd.ServiceName:=\"_tinypipe-relay._tcp\"";
 
 /// Additional properties the watcher fetches alongside each discovered
 /// service. Without explicitly requesting these, `DeviceInformation`
@@ -139,7 +139,7 @@ fn run(tx: mpsc::Sender<Candidate>) -> WinResult<()> {
     ))?;
 
     watcher.Start()?;
-    info!(service = "_jetkvm-agent._tcp", "WinRT mDNS watcher started");
+    info!(service = "_tinypipe-relay._tcp", "WinRT mDNS watcher started");
 
     // Park forever. The WinRT runtime delivers `Added` events on its
     // own thread pool; the watcher keeps itself alive through its

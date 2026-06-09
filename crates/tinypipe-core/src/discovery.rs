@@ -11,7 +11,7 @@
 //! - [`Candidate`] — one `(scope_id, peer, device_id, tcp_port)` tuple,
 //!   the unit a backend pushes into the agent supervisor.
 //! - [`is_usb_link_local`] — `fe80::/10` filter for dropping advertisements
-//!   that resolved to a non-USB interface (the JetKVM-side responder is
+//!   that resolved to a non-USB interface (the device-side responder is
 //!   meant to be scoped to `usb0` only, but defensive filtering is cheap).
 //!
 //! See [`tinypipe-protocol/docs/discovery.md`](../../../tinypipe-protocol/docs/discovery.md)
@@ -32,7 +32,7 @@ pub struct Candidate {
     /// connect. Not stable across reboots / USB re-plug, so we never
     /// persist it.
     pub scope_id: u32,
-    /// JetKVM's IPv6 link-local address. Always `fe80::/10`.
+    /// The KVM device's IPv6 link-local address. Always `fe80::/10`.
     pub peer: Ipv6Addr,
     /// `device_id` from the TXT records. Stable across reboots; used as
     /// the keychain account key.
@@ -47,9 +47,9 @@ pub struct Candidate {
 /// `true` iff `addr` is in `fe80::/10` (IPv6 link-local).
 ///
 /// Used by every backend to drop advertisements that resolved to a
-/// globally-routable address — those come from the JetKVM's LAN/Wi-Fi
-/// side, where the agent relay isn't listening. The USB-Ethernet side
-/// has only link-local addresses by design.
+/// globally-routable address — those come from the device's LAN/Wi-Fi
+/// side, where the relay isn't listening. The USB-Ethernet side has
+/// only link-local addresses by design.
 pub fn is_usb_link_local(addr: &Ipv6Addr) -> bool {
     addr.segments()[0] & 0xffc0 == 0xfe80
 }

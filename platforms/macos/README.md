@@ -38,12 +38,12 @@ xcodebuild -project TinypipeApp.xcodeproj -scheme TinypipeApp \
 
 The menu-bar icon should appear in the top-right of your menu bar (no Dock
 icon — `LSUIElement=true` in the auto-generated Info.plist). Click it to
-see the connection state; choose **Pair…** to enter the JetKVM pairing
-token.
+see the connection state; choose **Pair…** to enter the KVM device's
+pairing token.
 
 ## First-connect macOS prompts
 
-- **"Trust this network interface"** — accept it the first time a JetKVM is plugged in. The CDC-NCM virtual NIC is point-to-point and has no upstream; trusting it is safe.
+- **"Trust this network interface"** — accept it the first time a KVM device is plugged in. The CDC-NCM virtual NIC is point-to-point and has no upstream; trusting it is safe.
 - **Local Network access prompt** — accept it. mDNS discovery goes through the system `mDNSResponder`, and macOS gates that behind the Local Network privacy prompt on first use. (The Info.plist's `NSLocalNetworkUsageDescription` provides the explanation string.)
 
 ## Layout

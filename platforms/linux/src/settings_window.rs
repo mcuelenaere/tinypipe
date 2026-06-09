@@ -97,7 +97,7 @@ fn label_line(text: &str) -> Label {
 
 fn state_label(state: &AgentStateView) -> &'static str {
     match state.kind {
-        AgentStateKind::Absent => "JetKVM not detected",
+        AgentStateKind::Absent => "KVM device not detected",
         AgentStateKind::Pairing => "Waiting for pairing",
         AgentStateKind::Connecting => "Connecting…",
         AgentStateKind::Authenticated => "Connected",

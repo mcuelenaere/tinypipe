@@ -1,4 +1,4 @@
-//! High-level [`Agent`] wrapping the lifecycle of a single connected JetKVM.
+//! High-level [`Agent`] wrapping the lifecycle of a single connected KVM device.
 //!
 //! ## Architecture
 //!
@@ -77,9 +77,9 @@ pub enum AgentError {
 /// UI-facing connection state. Same variants the platform UIs already render.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AgentStateKind {
-    /// No JetKVM detected on USB.
+    /// No KVM device detected on USB.
     Absent,
-    /// JetKVM detected but no pairing token stored.
+    /// KVM device detected but no pairing token stored.
     Pairing,
     /// Token present, attempting handshake.
     Connecting,
@@ -426,7 +426,7 @@ fn init_default_tracing() {
 /// Authenticated state machine, restarting from the top on any non-fatal
 /// failure. Candidate sourcing is push-based: a cached candidate from a
 /// prior pairing is tried first (one shot), and after that the supervisor
-/// blocks on the beacon channel for fresh JetKVM announcements.
+/// blocks on the beacon channel for fresh device announcements.
 async fn supervisor_loop(
     hub: Arc<StateHub>,
     token_store: Arc<dyn TokenStore + Send + Sync>,
@@ -447,8 +447,8 @@ async fn supervisor_loop(
             handle_command_idle(cmd, &token_store, &hub);
         }
 
-        // 1. Wait for a beacon. The JetKVM beacons every 5 s, so a
-        //    freshly-plugged JetKVM lands here within one beacon period.
+        // 1. Wait for a beacon. The device beacons every 5 s, so a
+        //    freshly-plugged device lands here within one beacon period.
         hub.update(|s| {
             if s.kind != AgentStateKind::Pairing {
                 s.kind = AgentStateKind::Absent;
@@ -513,7 +513,7 @@ async fn supervisor_loop(
                     s.kind = AgentStateKind::Pairing;
                     s.device_serial = candidate.device_id.clone();
                     s.last_message =
-                        Some("JetKVM rejected the pairing token. Re-pair via the web UI.".into());
+                        Some("The KVM device rejected the pairing token. Re-pair via the web UI.".into());
                 });
                 continue;
             }
@@ -521,7 +521,7 @@ async fn supervisor_loop(
                 hub.update(|s| {
                     s.kind = AgentStateKind::Absent;
                     s.last_message =
-                        Some("clipboard_sync is disabled on the JetKVM (toggle in web UI).".into());
+                        Some("clipboard_sync is disabled on the KVM device (toggle in web UI).".into());
                 });
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
@@ -559,13 +559,13 @@ async fn supervisor_loop(
                 hub.update(|s| {
                     s.kind = AgentStateKind::Pairing;
                     s.device_serial = candidate.device_id.clone();
-                    s.last_message = Some("JetKVM rotated the token; please re-pair.".into());
+                    s.last_message = Some("The KVM device rotated the token; please re-pair.".into());
                 });
             }
             SessionExit::ClipboardSyncDisabled => {
                 hub.update(|s| {
                     s.kind = AgentStateKind::Absent;
-                    s.last_message = Some("clipboard_sync was disabled on the JetKVM.".into());
+                    s.last_message = Some("clipboard_sync was disabled on the KVM device.".into());
                 });
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
@@ -574,7 +574,7 @@ async fn supervisor_loop(
 }
 
 /// Block until either:
-/// - a JetKVM beacon arrives → return the candidate;
+/// - a device beacon arrives → return the candidate;
 /// - a [`AgentCommand`] arrives → handle it idle-style and keep waiting;
 /// - the beacon channel closes → return `None` to signal supervisor shutdown.
 async fn next_beacon(

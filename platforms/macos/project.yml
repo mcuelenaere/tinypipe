@@ -26,12 +26,12 @@ settings:
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     # Required on macOS 15+ (Sequoia) / macOS 26+ (Tahoe): without this
     # key the system silently denies access to local-network multicast.
-    # The IPv6 multicast joins for the JetKVM discovery beacon (`ff02::1`)
+    # The IPv6 multicast joins for the KVM discovery beacon (`ff02::1`)
     # still appear to succeed at the kernel level, but no datagrams are
     # delivered to userspace and no permission prompt is ever shown.
     # Setting this description string turns the prompt on; once the user
     # clicks "Allow", beacon recv starts working.
-    INFOPLIST_KEY_NSLocalNetworkUsageDescription: tinypipe uses local network multicast (IPv6 ff02::1) to discover JetKVM devices over USB-Ethernet.
+    INFOPLIST_KEY_NSLocalNetworkUsageDescription: tinypipe uses local network multicast (IPv6 ff02::1) to discover KVM devices over USB-Ethernet.
     # Ad-hoc local signing so the build doesn't require an Apple Developer team.
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: "-"

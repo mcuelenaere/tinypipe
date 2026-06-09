@@ -22,7 +22,7 @@ struct TinypipeApp: App {
         }
         .menuBarExtraStyle(.menu)
 
-        Window("Pair with JetKVM", id: WindowID.pair) {
+        Window(WindowID.pairTitle, id: WindowID.pair) {
             PairWindow(agent: agent)
         }
         .windowResizability(.contentSize)
@@ -39,6 +39,9 @@ struct TinypipeApp: App {
 
 enum WindowID {
     static let pair = "pair"
+    /// Also used by `findWindow(titled:)` to locate the NSWindow — must
+    /// match the `Window` scene's title.
+    static let pairTitle = "Pair with KVM device"
 }
 
 /// Contents of the dropdown when the user clicks the menu-bar icon.
@@ -90,7 +93,7 @@ struct MenuBarContent: View {
         openWindow(id: WindowID.pair)
         DispatchQueue.main.async {
             NSApplication.shared.activate(ignoringOtherApps: true)
-            if let window = findWindow(titled: "Pair with JetKVM") {
+            if let window = findWindow(titled: WindowID.pairTitle) {
                 window.level = .floating  // belt-and-suspenders alongside
                                           // PairWindow's WindowConfigurator
                 window.makeKeyAndOrderFront(nil)
