@@ -1,6 +1,6 @@
 [package]
 name = "tinypipe-linux"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -36,3 +36,68 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 gtk4 = "0.11"
 glib = "0.22"
 tray-icon = "0.24"
+# Decode the compile-time-embedded tray PNG into RGBA for Icon::from_rgba
+# (tray-icon 0.24 has no from_path). Already in the tree transitively via
+# tray-icon; pinned here so we can call it directly. assets/generate-icons.sh
+# emits straight RGBA8, so the plain decode path suffices.
+png = "0.17"
+
+# ---------------------------------------------------------------------------
+# Packaging metadata. Asset *source* paths are resolved differently by the two
+# tools, so the two sections deliberately spell them out differently:
+#   - cargo-deb          → relative to THIS crate dir (platforms/linux/).
+#                          Run: `cargo deb -p tinypipe-linux` (any cwd).
+#   - cargo-generate-rpm → relative to the cwd it's run from. We run it from the
+#                          workspace ROOT: `cargo generate-rpm -p platforms/linux`
+#                          (-p is a package DIRECTORY here, not a crate name).
+# `target/release/tinypipe-linux` works for both — each maps it to the shared
+# workspace target dir. Strip the binary before packaging (see release CI).
+# Dependency names are distro-specific: .deb uses Debian/Ubuntu names, .rpm
+# uses Fedora names (openSUSE differs — documented in platforms/linux/README).
+# ---------------------------------------------------------------------------
+
+[package.metadata.deb]
+name = "tinypipe"
+maintainer = "Maurus Cuelenaere <maurus@delta.app>"
+copyright = "tinypipe contributors"
+section = "utils"
+priority = "optional"
+extended-description = "Host-side clipboard-sync agent for JetKVM. Runs as a GTK system-tray app, discovers JetKVM devices over the USB-Ethernet link, and mirrors the clipboard bidirectionally with remote operators."
+# `$auto` (dpkg-shlibdeps) already detects most of these from the linked
+# binary; listed explicitly as a safety net. libxdo3 is pulled in by tray-icon.
+depends = "$auto, libgtk-4-1, libayatana-appindicator3-1, libxdo3"
+assets = [
+    ["target/release/tinypipe-linux", "usr/bin/tinypipe-linux", "755"],
+    ["resources/app.tinypipe.desktop", "usr/share/applications/app.tinypipe.desktop", "644"],
+    ["../../assets/icons/hicolor/16x16/apps/app.tinypipe.png", "usr/share/icons/hicolor/16x16/apps/app.tinypipe.png", "644"],
+    ["../../assets/icons/hicolor/22x22/apps/app.tinypipe.png", "usr/share/icons/hicolor/22x22/apps/app.tinypipe.png", "644"],
+    ["../../assets/icons/hicolor/24x24/apps/app.tinypipe.png", "usr/share/icons/hicolor/24x24/apps/app.tinypipe.png", "644"],
+    ["../../assets/icons/hicolor/32x32/apps/app.tinypipe.png", "usr/share/icons/hicolor/32x32/apps/app.tinypipe.png", "644"],
+    ["../../assets/icons/hicolor/48x48/apps/app.tinypipe.png", "usr/share/icons/hicolor/48x48/apps/app.tinypipe.png", "644"],
+    ["../../assets/icons/hicolor/64x64/apps/app.tinypipe.png", "usr/share/icons/hicolor/64x64/apps/app.tinypipe.png", "644"],
+    ["../../assets/icons/hicolor/128x128/apps/app.tinypipe.png", "usr/share/icons/hicolor/128x128/apps/app.tinypipe.png", "644"],
+    ["../../assets/icons/hicolor/256x256/apps/app.tinypipe.png", "usr/share/icons/hicolor/256x256/apps/app.tinypipe.png", "644"],
+    ["../../assets/icons/hicolor/512x512/apps/app.tinypipe.png", "usr/share/icons/hicolor/512x512/apps/app.tinypipe.png", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "tinypipe"
+summary = "Host-side clipboard-sync agent for JetKVM (GTK tray app)"
+assets = [
+    { source = "target/release/tinypipe-linux", dest = "/usr/bin/tinypipe-linux", mode = "755" },
+    { source = "platforms/linux/resources/app.tinypipe.desktop", dest = "/usr/share/applications/app.tinypipe.desktop", mode = "644" },
+    { source = "assets/icons/hicolor/16x16/apps/app.tinypipe.png", dest = "/usr/share/icons/hicolor/16x16/apps/app.tinypipe.png", mode = "644" },
+    { source = "assets/icons/hicolor/22x22/apps/app.tinypipe.png", dest = "/usr/share/icons/hicolor/22x22/apps/app.tinypipe.png", mode = "644" },
+    { source = "assets/icons/hicolor/24x24/apps/app.tinypipe.png", dest = "/usr/share/icons/hicolor/24x24/apps/app.tinypipe.png", mode = "644" },
+    { source = "assets/icons/hicolor/32x32/apps/app.tinypipe.png", dest = "/usr/share/icons/hicolor/32x32/apps/app.tinypipe.png", mode = "644" },
+    { source = "assets/icons/hicolor/48x48/apps/app.tinypipe.png", dest = "/usr/share/icons/hicolor/48x48/apps/app.tinypipe.png", mode = "644" },
+    { source = "assets/icons/hicolor/64x64/apps/app.tinypipe.png", dest = "/usr/share/icons/hicolor/64x64/apps/app.tinypipe.png", mode = "644" },
+    { source = "assets/icons/hicolor/128x128/apps/app.tinypipe.png", dest = "/usr/share/icons/hicolor/128x128/apps/app.tinypipe.png", mode = "644" },
+    { source = "assets/icons/hicolor/256x256/apps/app.tinypipe.png", dest = "/usr/share/icons/hicolor/256x256/apps/app.tinypipe.png", mode = "644" },
+    { source = "assets/icons/hicolor/512x512/apps/app.tinypipe.png", dest = "/usr/share/icons/hicolor/512x512/apps/app.tinypipe.png", mode = "644" },
+]
+
+[package.metadata.generate-rpm.requires]
+gtk4 = "*"
+libayatana-appindicator-gtk3 = "*"
+libxdo = "*"

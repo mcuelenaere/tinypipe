@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="windows-1252"?>
+<!--
+  WiX v3 installer definition for tinypipe (Windows). Built via cargo-wix:
+
+      cargo wix -p tinypipe-windows
+
+  cargo-wix discovers this file at wix/main.wxs and passes preprocessor
+  variables to candle; we rely on:
+    $(var.Version)            installer version (the crate's package version)
+    $(var.CargoTargetBinDir)  absolute dir holding the built .exe
+
+  The product/ARP icon is read from resources\tinypipe.ico relative to the
+  crate root (cargo-wix runs candle from the package directory). That same
+  .ico is embedded into the exe by build.rs.
+
+  perMachine install → Program Files + a Start-Menu shortcut. Autostart is
+  handled by the app at runtime (auto-launch crate), not the installer.
+-->
+<?if $(sys.BUILDARCH) = x64 or $(sys.BUILDARCH) = arm64 ?>
+    <?define PlatformProgramFilesFolder = "ProgramFiles64Folder" ?>
+<?else?>
+    <?define PlatformProgramFilesFolder = "ProgramFilesFolder" ?>
+<?endif?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+    <Product
+        Id="*"
+        Name="tinypipe"
+        UpgradeCode="E790A8B2-542A-40CC-86F6-6D17D77D5F4E"
+        Manufacturer="tinypipe contributors"
+        Language="1033"
+        Codepage="1252"
+        Version="$(var.Version)">
+
+        <Package Id="*"
+            Keywords="Installer"
+            Description="tinypipe clipboard-sync agent for JetKVM"
+            Manufacturer="tinypipe contributors"
+            InstallerVersion="450"
+            Languages="1033"
+            Compressed="yes"
+            InstallScope="perMachine"
+            SummaryCodepage="1252"/>
+
+        <MajorUpgrade
+            Schedule="afterInstallInitialize"
+            DowngradeErrorMessage="A newer version of [ProductName] is already installed. Setup will now exit."/>
+
+        <Media Id="1" Cabinet="media1.cab" EmbedCab="yes" DiskPrompt="CD-ROM #1"/>
+        <Property Id="DiskPrompt" Value="tinypipe Installation"/>
+
+        <Directory Id="TARGETDIR" Name="SourceDir">
+            <Directory Id="$(var.PlatformProgramFilesFolder)">
+                <Directory Id="APPLICATIONFOLDER" Name="tinypipe">
+                    <Component Id="Binary" Guid="*">
+                        <File Id="exe0"
+                            Name="tinypipe-windows.exe"
+                            DiskId="1"
+                            Source="$(var.CargoTargetBinDir)\tinypipe-windows.exe"
+                            KeyPath="yes"/>
+                    </Component>
+                </Directory>
+            </Directory>
+
+            <Directory Id="ProgramMenuFolder">
+                <Component Id="StartMenuShortcut" Guid="*">
+                    <Shortcut Id="AppShortcut"
+                        Name="tinypipe"
+                        Description="Clipboard-sync agent for JetKVM"
+                        Target="[APPLICATIONFOLDER]tinypipe-windows.exe"
+                        WorkingDirectory="APPLICATIONFOLDER"
+                        Icon="ProductICO"/>
+                    <RegistryValue
+                        Root="HKMU"
+                        Key="Software\tinypipe"
+                        Name="installed"
+                        Type="integer"
+                        Value="1"
+                        KeyPath="yes"/>
+                </Component>
+            </Directory>
+        </Directory>
+
+        <Feature Id="Binaries" Title="tinypipe" Level="1">
+            <ComponentRef Id="Binary"/>
+            <ComponentRef Id="StartMenuShortcut"/>
+        </Feature>
+
+        <!-- Add/Remove Programs presentation -->
+        <Icon Id="ProductICO" SourceFile="resources\tinypipe.ico"/>
+        <Property Id="ARPPRODUCTICON" Value="ProductICO"/>
+        <Property Id="ARPNOREPAIR" Value="1" Secure="yes"/>
+    </Product>
+</Wix>

@@ -114,11 +114,15 @@ fn setup(app: &Application) -> Result<()> {
     let settings_id = settings_item.id().clone();
     let quit_id = quit_item.id().clone();
 
-    let tray = TrayIconBuilder::new()
+    let mut tray_builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("tinypipe — starting…")
-        // TODO: bundle a real icon. For now `with_icon` is omitted and
-        // tray-icon falls back to its built-in placeholder.
+        .with_tooltip("tinypipe — starting…");
+    match load_tray_icon() {
+        Some(icon) => tray_builder = tray_builder.with_icon(icon),
+        // Non-fatal: tray-icon falls back to its built-in placeholder.
+        None => warn!("tray icon asset failed to decode; using placeholder"),
+    }
+    let tray = tray_builder
         .build()
         .map_err(|e| anyhow!("TrayIconBuilder::build: {e}"))?;
 
@@ -190,6 +194,23 @@ fn status_label(state: &AgentStateView) -> &'static str {
 
 fn status_tip(state: &AgentStateView) -> String {
     format!("tinypipe — {}", status_label(state))
+}
+
+/// Decode the 64×64 tray icon baked in at compile time. The PNG is generated
+/// by `assets/generate-icons.sh` as straight 8-bit RGBA, so a plain decode
+/// hands `Icon::from_rgba` exactly the buffer it wants. Returns `None` on any
+/// decode surprise so the caller can fall back to tray-icon's placeholder.
+fn load_tray_icon() -> Option<tray_icon::Icon> {
+    const PNG: &[u8] = include_bytes!("../../../assets/icons/hicolor/64x64/apps/app.tinypipe.png");
+
+    let mut reader = png::Decoder::new(PNG).read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    buf.truncate(info.line_size * info.height as usize);
+    tray_icon::Icon::from_rgba(buf, info.width, info.height).ok()
 }
 
 // Tray icon + agent need to outlive `setup()` since the closures captured

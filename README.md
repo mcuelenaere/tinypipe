@@ -71,6 +71,39 @@ cargo run -p tinypipe-linux
 cargo run -p tinypipe-windows
 ```
 
+## Packaging & releases
+
+Pushing a tag (`git tag vX.Y.Z && git push origin vX.Y.Z`) runs
+[`.github/workflows/release.yml`](.github/workflows/release.yml), which builds
+each platform's installer and attaches them to a **draft** GitHub Release:
+
+| Platform | Artifact                          | Tooling                                                                                              | Signed?                              |
+| -------- | --------------------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| macOS    | `Tinypipe-<ver>.dmg` (universal)  | `xcodebuild` + `create-dmg` ([build-app.sh --dmg](platforms/macos/scripts/build-app.sh))             | ad-hoc (notarization-ready)          |
+| Windows  | `tinypipe-<ver>-x86_64.msi`       | WiX v3 via `cargo-wix` ([wix/main.wxs](platforms/windows/wix/main.wxs))                              | SignPath (free OSS) once configured  |
+| Linux    | `.deb` + `.rpm`                   | `cargo-deb` / `cargo-generate-rpm` ([metadata](platforms/linux/Cargo.toml))                          | unsigned                             |
+
+Build any installer locally:
+
+```bash
+./platforms/macos/scripts/build-app.sh --dmg # → platforms/macos/dist/Tinypipe-<ver>.dmg
+cargo deb -p tinypipe-linux                  # → target/debian/*.deb        (Debian/Ubuntu)
+cargo generate-rpm -p platforms/linux        # → target/generate-rpm/*.rpm  (Fedora; run from repo root)
+cargo wix -p tinypipe-windows                # → target/wix/*.msi           (on Windows)
+```
+
+App icons for every platform are generated from
+[`assets/icon.svg`](assets/icon.svg) (a placeholder — drop in a real design and
+re-run) by [`assets/generate-icons.sh`](assets/generate-icons.sh). The release
+version is single-sourced from `[workspace.package].version`; CI asserts the git
+tag and the macOS `MARKETING_VERSION` agree with it.
+
+**Installing the macOS build (unsigned for now):** the `.dmg` isn't notarized
+yet, so Gatekeeper blocks it on first launch on another Mac. Right-click the app
+→ **Open**, or run `xattr -dr com.apple.quarantine /Applications/TinypipeApp.app`.
+Developer-ID signing + notarization slot into `build-app.sh` via env vars once an
+Apple Developer account exists — see that script's header.
+
 ## Status
 
 Personal project, alpha. The protocol shape is settling but device-side support isn't yet in the upstream JetKVM firmware — tinypipe currently pairs with a fork that adds the relay and mDNS advertisement.
