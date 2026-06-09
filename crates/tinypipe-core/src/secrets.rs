@@ -5,13 +5,24 @@
 //! are stored as their RFC 4648 base32 encoding (52 ASCII chars without
 //! padding) — same canonical form the JetKVM web UI displays.
 //!
+//! Backend: `keyring-core`'s [`Entry`](keyring_core::Entry) API over one
+//! native store crate per platform — macOS legacy Keychain
+//! (`apple-native-keyring-store`), Windows Credential Manager
+//! (`windows-native-keyring-store`), Secret Service over zbus on Linux
+//! (`zbus-secret-service-keyring-store`). The store is installed as the
+//! process-wide keyring-core default, lazily, on first use — see
+//! [`ensure_default_store`].
+//!
 //! Per the v1 scope decision (HID protocol agent plan): keychain-only.
 //! On Linux this requires a running D-Bus session + a Secret Service provider
 //! (gnome-keyring / kwallet). Headless / containerised Linux without one is
 //! intentionally unsupported in v1 — the alternative (writing the 32-byte
 //! secret to disk) would degrade security with no user opt-in.
 
+use std::sync::{Arc, Mutex};
+
 use data_encoding::BASE32_NOPAD;
+use keyring_core::CredentialStore;
 use thiserror::Error;
 
 use tinypipe_protocol::TOKEN_LEN;
@@ -29,7 +40,10 @@ pub const PENDING_SERIAL_PLACEHOLDER: &str = "pending";
 #[derive(Error, Debug)]
 pub enum TokenStoreError {
     #[error("keyring backend: {0}")]
-    Backend(#[from] keyring::Error),
+    Backend(#[from] keyring_core::Error),
+
+    #[error("credential store unavailable: {0}")]
+    StoreInit(String),
 
     #[error("no token stored for device {0:?}")]
     NotFound(String),
@@ -65,9 +79,48 @@ impl KeyringStore {
         }
     }
 
-    fn entry(&self, device_serial: &str) -> Result<keyring::Entry, TokenStoreError> {
-        Ok(keyring::Entry::new(&self.service, device_serial)?)
+    fn entry(&self, device_serial: &str) -> Result<keyring_core::Entry, TokenStoreError> {
+        ensure_default_store()?;
+        Ok(keyring_core::Entry::new(&self.service, device_serial)?)
     }
+}
+
+/// Install the platform credential store as keyring-core's process-wide
+/// default, on first use. Failures are NOT cached: if the store can't be
+/// opened (e.g. the Secret Service isn't on the session bus yet at login),
+/// the next entry operation retries — matching keyring v3's lazy-connect
+/// behaviour.
+fn ensure_default_store() -> Result<(), TokenStoreError> {
+    static INIT: Mutex<()> = Mutex::new(());
+    if keyring_core::get_default_store().is_some() {
+        return Ok(());
+    }
+    let _guard = INIT.lock().unwrap();
+    // Re-check under the lock: another thread may have won the race.
+    if keyring_core::get_default_store().is_some() {
+        return Ok(());
+    }
+    let store = open_platform_store().map_err(|e| TokenStoreError::StoreInit(e.to_string()))?;
+    keyring_core::set_default_store(store);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn open_platform_store() -> Result<Arc<CredentialStore>, keyring_core::Error> {
+    let store: Arc<CredentialStore> = apple_native_keyring_store::keychain::Store::new()?;
+    Ok(store)
+}
+
+#[cfg(target_os = "windows")]
+fn open_platform_store() -> Result<Arc<CredentialStore>, keyring_core::Error> {
+    let store: Arc<CredentialStore> = windows_native_keyring_store::Store::new()?;
+    Ok(store)
+}
+
+#[cfg(target_os = "linux")]
+fn open_platform_store() -> Result<Arc<CredentialStore>, keyring_core::Error> {
+    let store: Arc<CredentialStore> = zbus_secret_service_keyring_store::Store::new()?;
+    Ok(store)
 }
 
 impl Default for KeyringStore {
@@ -81,7 +134,7 @@ impl TokenStore for KeyringStore {
         let entry = self.entry(device_serial)?;
         let base32 = match entry.get_password() {
             Ok(s) => s,
-            Err(keyring::Error::NoEntry) => {
+            Err(keyring_core::Error::NoEntry) => {
                 return Err(TokenStoreError::NotFound(device_serial.to_string()))
             }
             Err(e) => return Err(TokenStoreError::Backend(e)),
@@ -109,7 +162,7 @@ impl TokenStore for KeyringStore {
         match entry.delete_credential() {
             Ok(()) => Ok(()),
             // Already gone — treat as success.
-            Err(keyring::Error::NoEntry) => Ok(()),
+            Err(keyring_core::Error::NoEntry) => Ok(()),
             Err(e) => Err(TokenStoreError::Backend(e)),
         }
     }

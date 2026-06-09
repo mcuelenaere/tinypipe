@@ -13,9 +13,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 clipboard-rs = "0.3"
-# Pinned to v3: keyring v4 is upstream's CLI/sample crate (they say don't
-# upgrade to it). Migrating means keyring-core + per-platform store crates.
-keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+# Credential storage: keyring-core's Entry API + one native store crate per
+# platform (below), installed as the process-wide default in secrets.rs.
+# (The old `keyring` facade became a CLI/sample crate in v4.)
+keyring-core = "1"
 auto-launch = "0.6"
 data-encoding = "2"
 # Async runtime for discovery / transport. `full` is overkill in unit tests
@@ -37,6 +38,25 @@ pin-project-lite = "0.2.17"
 [dev-dependencies]
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The file-based "legacy keychain" (SecKeychain) — the same store keyring
+# v3's "apple-native" feature used. The "protected data" store would need
+# sandbox entitlements / a provisioning profile we don't have.
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# default-features off: "search" only adds a credential-search API (and a
+# regex dependency) we don't use.
+windows-native-keyring-store = { version = "1.1", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Pure-Rust Secret Service client over zbus — no libdbus C library, same
+# direction as the ksni tray in the Linux app. The async-io runtime flavour
+# is deliberate: its block_on just parks the calling thread, so the store is
+# safe to call from tokio worker threads (the rt-tokio flavour goes through
+# zbus::blocking, which must not be used inside an async context).
+zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
 
 # libc::if_nametoindex — used only by the smoke example's `scope_id_for`
 # helper, to resolve a `--target` interface name into the scope id needed

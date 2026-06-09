@@ -8,16 +8,16 @@ Tray-resident agent for Linux desktops. GTK4 windows for pair / settings, plus a
 
 ```bash
 # Build deps (Debian/Ubuntu) — libgtk-4 for the pair / settings windows,
-# libdbus-1 for keyring's secret-service backend, protobuf-compiler for the
-# protocol crate's prost-build step. The tray itself is pure Rust (ksni/zbus)
-# and needs no system libraries.
-sudo apt install libgtk-4-dev libdbus-1-dev protobuf-compiler
+# protobuf-compiler for the protocol crate's prost-build step. The tray
+# (ksni) and the Secret Service keyring store are pure Rust over zbus and
+# need no system libraries.
+sudo apt install libgtk-4-dev protobuf-compiler
 
 # Build deps (Fedora)
-sudo dnf install gtk4-devel dbus-devel protobuf-compiler
+sudo dnf install gtk4-devel protobuf-compiler
 
 # Build deps (Arch)
-sudo pacman -S gtk4 dbus protobuf
+sudo pacman -S gtk4 protobuf
 
 cargo run -p tinypipe-linux
 ```

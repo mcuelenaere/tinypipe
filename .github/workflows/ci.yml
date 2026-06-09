@@ -60,13 +60,6 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v6
-      - name: Install Linux system deps
-        if: runner.os == 'Linux'
-        # libdbus-1-dev: keyring's sync-secret-service backend links the
-        # `dbus` C library on Linux.
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
@@ -86,12 +79,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install Linux system deps
-        # The tray (ksni) is pure Rust over zbus, so only GTK4 (windows) and
-        # libdbus (keyring's secret-service backend) are needed.
+        # The tray (ksni) and the Secret Service keyring store are pure Rust
+        # over zbus, so only GTK4 (pair / settings windows) is needed.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libdbus-1-dev pkg-config
+            libgtk-4-dev pkg-config
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
