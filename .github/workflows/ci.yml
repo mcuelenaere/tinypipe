@@ -6,7 +6,7 @@
 #                    tinypipe-core) on all three OSes. Core has cfg(target_os)
 #                    code paths (clipboard, keyring, autostart), so each OS
 #                    genuinely exercises different code.
-#   - linux-app    — clippy + link the GTK4/AppIndicator tray binary.
+#   - linux-app    — clippy + link the GTK4 + ksni (StatusNotifierItem) tray binary.
 #   - windows-app  — clippy + link the Win32/WinRT tray binary.
 #   - macos-app    — full TinypipeApp.app via build-app.sh (universal Rust
 #                    staticlib → swift-bridge package → xcodegen → xcodebuild).
@@ -86,11 +86,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install Linux system deps
+        # The tray (ksni) is pure Rust over zbus, so only GTK4 (windows) and
+        # libdbus (keyring's secret-service backend) are needed.
         run: |
           sudo apt-get update
-          # libxdo-dev: muda (tray-icon's menu library) links libxdo on Linux.
           sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libayatana-appindicator3-dev libxdo-dev libdbus-1-dev pkg-config
+            libgtk-4-dev libdbus-1-dev pkg-config
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
@@ -101,7 +102,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked -p tinypipe-linux --all-targets
       # Clippy type-checks but doesn't link; a real build catches missing
-      # system libraries (gtk4, ayatana-appindicator) at link time.
+      # system libraries (gtk4) at link time.
       - name: Build
         run: cargo build --locked -p tinypipe-linux
 

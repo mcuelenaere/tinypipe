@@ -167,11 +167,11 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Install build dependencies
         # Same set as ci.yml's linux-app job: libdbus-1-dev for keyring's
-        # secret-service backend, libxdo-dev for tray-icon's menu crate.
+        # secret-service backend. The tray (ksni) is pure Rust over zbus.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libayatana-appindicator3-dev libdbus-1-dev libxdo-dev pkg-config
+            libgtk-4-dev libdbus-1-dev pkg-config
       - name: Install packaging tools
         run: cargo install cargo-deb cargo-generate-rpm --locked
       - name: Build release binary

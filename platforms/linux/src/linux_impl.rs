@@ -2,34 +2,37 @@
 //!
 //! Strategy:
 //!   - A `gtk4::Application` provides the GLib main loop. We `hold()` it
-//!     during `setup()` and stash the returned `ApplicationHoldGuard` in
-//!     `AppState` so the loop stays alive even though we never show a
-//!     primary window (this is a tray app). Dropping the guard would let
-//!     the window-less app quit, so it must live for the whole run.
-//!   - `tray-icon` provides the system tray. On Linux it talks to a
-//!     `libayatana-appindicator3` daemon — see README for the GNOME caveat
-//!     where the AppIndicator extension must be installed.
+//!     during `setup()` and keep the returned `ApplicationHoldGuard` alive
+//!     for the whole run (this is a tray app with no primary window —
+//!     dropping the guard would let the window-less app quit).
+//!   - `ksni` provides the system tray: a pure-Rust StatusNotifierItem
+//!     implementation that speaks the SNI/DBusMenu protocols directly over
+//!     zbus. No libayatana-appindicator, no GTK3. The desktop still needs
+//!     an SNI host — see README for the GNOME caveat where the
+//!     AppIndicator extension must be installed.
+//!   - The tray glyph is the 64×64 PNG embedded at compile time, served
+//!     through the SNI `IconPixmap` property (decoded once in `setup()`).
+//!   - The ksni service runs on its own thread; menu callbacks fire there
+//!     and only forward a `MenuAction` over an `async_channel` that the
+//!     GTK main thread drains via `glib::spawn_future_local`, so all menu
+//!     work (windows, agent calls) stays on the GTK main thread.
 //!   - `tinypipe_core::Agent` runs on its own worker thread; we poll
-//!     `state()` from a 500 ms GLib timer to refresh the tray tooltip.
-//!   - Menu events arrive on a `crossbeam_channel` exposed by tray-icon's
-//!     `MenuEvent::receiver()`. We drain it from a GLib idle handler so all
-//!     menu work stays on the GTK main thread.
+//!     `state()` from a 500 ms GLib timer and push changes to the tray via
+//!     `ksni::blocking::Handle::update` (tooltip + menu enabled flags).
 
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use glib::{ControlFlow, MainContext};
+use glib::ControlFlow;
 use gtk4::prelude::*;
 use gtk4::Application;
+use ksni::blocking::TrayMethods;
+use ksni::menu::StandardItem;
+use ksni::{Icon, MenuItem, ToolTip};
 use tracing::{info, warn};
-use tray_icon::{
-    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
-    TrayIcon, TrayIconBuilder,
-};
 
-use tinypipe_core::{Agent, AgentStateKind, AgentStateView, KeyringStore};
+use tinypipe_core::{Agent, AgentStateKind, KeyringStore};
 
 use crate::discovery;
 
@@ -56,23 +59,91 @@ pub fn run() -> Result<()> {
     }
 }
 
-/// Bundle of process-wide state. Lives in the GLib timer / idle closures
-/// via `Rc<RefCell<…>>`. Single-threaded — all access from the GTK main
-/// thread.
-struct AppState {
-    agent: Rc<Agent>,
-    tray: TrayIcon,
-    pair_id: tray_icon::menu::MenuId,
-    settings_id: tray_icon::menu::MenuId,
-    forget_id: tray_icon::menu::MenuId,
-    quit_id: tray_icon::menu::MenuId,
-    forget_item: MenuItem,
-    pair_item: MenuItem,
-    // Keeps the GApplication alive while no window is visible. Dropping
-    // this guard releases the hold and lets the (window-less) tray app
-    // quit, so it must live as long as the process — `AppState` does,
-    // via the `Rc<RefCell<…>>` captured in the GLib timer/idle closures.
-    _hold: gtk4::gio::ApplicationHoldGuard,
+/// Menu actions forwarded from the ksni service thread to the GTK main
+/// thread. The `Agent` lives behind an `Rc` on the GTK thread, so tray
+/// callbacks only signal intent — they never touch the agent directly.
+enum MenuAction {
+    Pair,
+    Settings,
+    Forget,
+    Quit,
+}
+
+/// The StatusNotifierItem. Owned by ksni's service thread (hence `Send`),
+/// so it holds a cached copy of the agent state for rendering rather than
+/// the agent itself. The GTK side refreshes the cache through
+/// `Handle::update` from the 500 ms poll.
+struct TinypipeTray {
+    state: AgentStateKind,
+    icons: Vec<Icon>,
+    actions: async_channel::Sender<MenuAction>,
+}
+
+impl TinypipeTray {
+    fn send(&self, action: MenuAction) {
+        // Unbounded channel: try_send only fails if the GTK side dropped
+        // the receiver, which means the app is shutting down anyway.
+        if self.actions.try_send(action).is_err() {
+            warn!("menu action dropped; GTK receiver gone");
+        }
+    }
+}
+
+impl ksni::Tray for TinypipeTray {
+    // AppIndicator showed the menu on left-click too; keep that behavior
+    // instead of SNI's default Activate request (which we'd ignore).
+    const MENU_ON_ACTIVATE: bool = true;
+
+    fn id(&self) -> String {
+        APP_ID.into()
+    }
+
+    fn title(&self) -> String {
+        "tinypipe".into()
+    }
+
+    fn icon_pixmap(&self) -> Vec<Icon> {
+        self.icons.clone()
+    }
+
+    fn tool_tip(&self) -> ToolTip {
+        ToolTip {
+            title: status_tip(&self.state),
+            ..Default::default()
+        }
+    }
+
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        vec![
+            StandardItem {
+                label: "Pair…".into(),
+                enabled: self.state == AgentStateKind::Pairing,
+                activate: Box::new(|t: &mut Self| t.send(MenuAction::Pair)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Forget token".into(),
+                enabled: self.state == AgentStateKind::Authenticated,
+                activate: Box::new(|t: &mut Self| t.send(MenuAction::Forget)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Settings…".into(),
+                activate: Box::new(|t: &mut Self| t.send(MenuAction::Settings)),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: "Quit".into(),
+                activate: Box::new(|t: &mut Self| t.send(MenuAction::Quit)),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
 }
 
 fn setup(app: &Application) -> Result<()> {
@@ -90,100 +161,79 @@ fn setup(app: &Application) -> Result<()> {
     ));
     info!("agent started");
 
-    // Build the menu. The tray-icon crate wants ownership; we keep the
-    // `MenuItem` handles separately so we can toggle their enabled state.
-    let menu = Menu::new();
-    let pair_item = MenuItem::new("Pair…", true, None);
-    let forget_item = MenuItem::new("Forget token", false, None);
-    let settings_item = MenuItem::new("Settings…", true, None);
-    let quit_item = MenuItem::new("Quit", true, None);
+    let (action_tx, action_rx) = async_channel::unbounded();
 
-    menu.append(&pair_item)
-        .map_err(|e| anyhow!("menu.append(pair): {e}"))?;
-    menu.append(&forget_item)
-        .map_err(|e| anyhow!("menu.append(forget): {e}"))?;
-    menu.append(&settings_item)
-        .map_err(|e| anyhow!("menu.append(settings): {e}"))?;
-    menu.append(&PredefinedMenuItem::separator())
-        .map_err(|e| anyhow!("menu.append(separator): {e}"))?;
-    menu.append(&quit_item)
-        .map_err(|e| anyhow!("menu.append(quit): {e}"))?;
+    let icons = match load_tray_icon() {
+        Some(icon) => vec![icon],
+        // Non-fatal: the tray still works, just without a glyph.
+        None => {
+            warn!("tray icon asset failed to decode; tray will have no icon");
+            Vec::new()
+        }
+    };
+    let tray = TinypipeTray {
+        state: AgentStateKind::Absent,
+        icons,
+        actions: action_tx,
+    };
+    // assume_sni_available: without it, spawn() errors out when no
+    // StatusNotifierWatcher is on the bus (GNOME without the AppIndicator
+    // extension). The agent must keep running in that case — the icon
+    // appears whenever a watcher comes online.
+    let handle = tray
+        .assume_sni_available(true)
+        .spawn()
+        .map_err(|e| anyhow!("ksni tray spawn: {e}"))?;
 
-    let pair_id = pair_item.id().clone();
-    let forget_id = forget_item.id().clone();
-    let settings_id = settings_item.id().clone();
-    let quit_id = quit_item.id().clone();
-
-    let mut tray_builder = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("tinypipe — starting…");
-    match load_tray_icon() {
-        Some(icon) => tray_builder = tray_builder.with_icon(icon),
-        // Non-fatal: tray-icon falls back to its built-in placeholder.
-        None => warn!("tray icon asset failed to decode; using placeholder"),
-    }
-    let tray = tray_builder
-        .build()
-        .map_err(|e| anyhow!("TrayIconBuilder::build: {e}"))?;
-
-    let state = Rc::new(RefCell::new(AppState {
-        agent,
-        tray,
-        pair_id,
-        settings_id,
-        forget_id,
-        quit_id,
-        forget_item,
-        pair_item,
-        // Hold a reference so the app doesn't quit when no windows are
-        // visible — this is a tray-resident process. The guard is kept
-        // alive for the process lifetime by `AppState`.
-        _hold: app.hold(),
-    }));
-
-    // Drain tray-icon's menu-event channel from a GLib idle handler so
-    // menu actions run on the GTK main thread.
-    let receiver = MenuEvent::receiver().clone();
-    let state_for_idle = Rc::clone(&state);
-    let app_for_idle = app.clone();
-    glib::idle_add_local(move || {
-        while let Ok(event) = receiver.try_recv() {
-            let s = state_for_idle.borrow();
-            let id = event.id();
-            if *id == s.pair_id {
-                crate::pair_window::show(&app_for_idle, Rc::clone(&s.agent));
-            } else if *id == s.settings_id {
-                crate::settings_window::show(&app_for_idle, Rc::clone(&s.agent));
-            } else if *id == s.forget_id {
-                if let Err(e) = s.agent.forget_token() {
-                    warn!(error = %e, "forget_token failed");
+    // Drain menu actions on the GTK main thread. This future also owns
+    // the ApplicationHoldGuard: it lives until the tray service drops the
+    // sender (i.e. the whole process), keeping the window-less app alive.
+    let agent_for_actions = Rc::clone(&agent);
+    let app_for_actions = app.clone();
+    let hold = app.hold();
+    glib::spawn_future_local(async move {
+        let _hold = hold;
+        while let Ok(action) = action_rx.recv().await {
+            match action {
+                MenuAction::Pair => {
+                    crate::pair_window::show(&app_for_actions, Rc::clone(&agent_for_actions));
                 }
-            } else if *id == s.quit_id {
-                app_for_idle.quit();
+                MenuAction::Settings => {
+                    crate::settings_window::show(&app_for_actions, Rc::clone(&agent_for_actions));
+                }
+                MenuAction::Forget => {
+                    if let Err(e) = agent_for_actions.forget_token() {
+                        warn!(error = %e, "forget_token failed");
+                    }
+                }
+                MenuAction::Quit => app_for_actions.quit(),
             }
         }
-        ControlFlow::Continue
     });
 
-    // 500 ms tray refresh — tooltip + which menu items are enabled.
-    let state_for_timer = Rc::clone(&state);
+    // 500 ms tray refresh — tooltip + which menu items are enabled. Only
+    // push over to the ksni thread when the state actually changed; every
+    // Handle::update re-renders the menu and re-emits DBus signals.
+    let mut last_pushed: Option<AgentStateKind> = None;
     glib::timeout_add_local(Duration::from_millis(500), move || {
-        let s = state_for_timer.borrow();
-        let view = s.agent.state();
-        s.tray.set_tooltip(Some(&status_tip(&view))).ok();
-        // tray-icon's set_enabled lives on MenuItem.
-        s.pair_item
-            .set_enabled(view.kind == AgentStateKind::Pairing);
-        s.forget_item
-            .set_enabled(view.kind == AgentStateKind::Authenticated);
+        let view = agent.state();
+        if last_pushed.as_ref() == Some(&view.kind) {
+            return ControlFlow::Continue;
+        }
+        let pushed = handle.update(|tray| tray.state = view.kind.clone());
+        if pushed.is_none() {
+            // Tray service has shut down; nothing left to refresh.
+            return ControlFlow::Break;
+        }
+        last_pushed = Some(view.kind);
         ControlFlow::Continue
     });
 
     Ok(())
 }
 
-fn status_label(state: &AgentStateView) -> &'static str {
-    match state.kind {
+fn status_label(kind: &AgentStateKind) -> &'static str {
+    match kind {
         AgentStateKind::Absent => "JetKVM not detected",
         AgentStateKind::Pairing => "Waiting for pairing",
         AgentStateKind::Connecting => "Connecting…",
@@ -192,15 +242,16 @@ fn status_label(state: &AgentStateView) -> &'static str {
     }
 }
 
-fn status_tip(state: &AgentStateView) -> String {
-    format!("tinypipe — {}", status_label(state))
+fn status_tip(kind: &AgentStateKind) -> String {
+    format!("tinypipe — {}", status_label(kind))
 }
 
 /// Decode the 64×64 tray icon baked in at compile time. The PNG is generated
-/// by `assets/generate-icons.sh` as straight 8-bit RGBA, so a plain decode
-/// hands `Icon::from_rgba` exactly the buffer it wants. Returns `None` on any
-/// decode surprise so the caller can fall back to tray-icon's placeholder.
-fn load_tray_icon() -> Option<tray_icon::Icon> {
+/// by `assets/generate-icons.sh` as straight 8-bit RGBA; SNI wants ARGB32 in
+/// network byte order, so each pixel is rotated in place after decoding.
+/// Returns `None` on any decode surprise so the caller can fall back to an
+/// icon-less tray.
+fn load_tray_icon() -> Option<Icon> {
     const PNG: &[u8] = include_bytes!("../../../assets/icons/hicolor/64x64/apps/app.tinypipe.png");
 
     let mut reader = png::Decoder::new(PNG).read_info().ok()?;
@@ -210,18 +261,12 @@ fn load_tray_icon() -> Option<tray_icon::Icon> {
         return None;
     }
     buf.truncate(info.line_size * info.height as usize);
-    tray_icon::Icon::from_rgba(buf, info.width, info.height).ok()
-}
-
-// Tray icon + agent need to outlive `setup()` since the closures captured
-// in idle_add_local / timeout_add_local hold the Rc and keep them alive.
-// Suppress the warning for unused values in `setup`'s return path.
-#[allow(dead_code)]
-fn _keepalive_anchor() {
-    // No-op; documentation point.
-}
-
-// We intentionally don't drop `MainContext` here; GTK manages its lifetime.
-fn _glib_context() -> MainContext {
-    MainContext::default()
+    for px in buf.chunks_exact_mut(4) {
+        px.rotate_right(1); // RGBA → ARGB
+    }
+    Some(Icon {
+        width: info.width as i32,
+        height: info.height as i32,
+        data: buf,
+    })
 }

@@ -52,8 +52,8 @@ render_svg() {
         resvg -w "$size" -h "$size" "$SVG" "$out"
     else
         # -depth 8 + color-type=6: emit straight 8bpp truecolor RGBA (no 16-bit,
-        # no palette). tray-icon's Icon::from_rgba and the embedded `png` decode
-        # in linux_impl.rs assume plain RGBA8; ImageMagick would otherwise
+        # no palette). The embedded `png` decode in linux_impl.rs (SNI icon
+        # pixmap) assumes plain RGBA8; ImageMagick would otherwise
         # palette-optimize or keep 16-bit.
         "${IM[@]}" -background none "$SVG" -resize "${size}x${size}" \
                    -depth 8 -define png:color-type=6 "$out"

@@ -28,18 +28,28 @@ mdns-sd = "0.20"
 # pulls in the full tokio crate; `sync` is the minimum we need here.
 tokio = { version = "1", default-features = false, features = ["sync"] }
 
-# GTK4 + tray-icon link against system libraries (gtk4, glib, libayatana-
-# appindicator3), so they only build on Linux hosts. Gated to keep the
-# workspace clean on macOS / Windows.
+# GTK4 links against system libraries (gtk4, glib), so it only builds on
+# Linux hosts. Gated to keep the workspace clean on macOS / Windows.
 [target.'cfg(target_os = "linux")'.dependencies]
 # gtk4-rs 0.11 tracks gtk-rs-core 0.22; bump both in lockstep when upgrading.
 gtk4 = "0.11"
 glib = "0.22"
-tray-icon = "0.24"
-# Decode the compile-time-embedded tray PNG into RGBA for Icon::from_rgba
-# (tray-icon 0.24 has no from_path). Already in the tree transitively via
-# tray-icon; pinned here so we can call it directly. assets/generate-icons.sh
-# emits straight RGBA8, so the plain decode path suffices.
+# Pure-Rust StatusNotifierItem tray over zbus. Replaces tray-icon, whose
+# Linux backend (libappindicator + muda) dragged in the EOL GTK3 bindings
+# (gtk 0.18 → glib 0.18, RUSTSEC-2024-0429, fixed only in glib ≥ 0.20) and
+# required the libayatana-appindicator3 + libxdo system libraries.
+# default-features off: no tokio runtime in this app — "blocking" +
+# "async-io" run the tray service on its own thread.
+ksni = { version = "0.3.4", default-features = false, features = [
+    "async-io",
+    "blocking",
+] }
+# Hands MenuActions from ksni's service thread (menu callbacks) to the GTK
+# main loop, drained with glib::spawn_future_local.
+async-channel = "2"
+# Decode the compile-time-embedded tray PNG into RGBA for the SNI IconPixmap
+# property. assets/generate-icons.sh emits straight RGBA8, so the plain
+# decode path suffices.
 png = "0.17"
 
 # ---------------------------------------------------------------------------
@@ -64,8 +74,9 @@ section = "utils"
 priority = "optional"
 extended-description = "Host-side clipboard-sync agent for JetKVM. Runs as a GTK system-tray app, discovers JetKVM devices over the USB-Ethernet link, and mirrors the clipboard bidirectionally with remote operators."
 # `$auto` (dpkg-shlibdeps) already detects most of these from the linked
-# binary; listed explicitly as a safety net. libxdo3 is pulled in by tray-icon.
-depends = "$auto, libgtk-4-1, libayatana-appindicator3-1, libxdo3"
+# binary; listed explicitly as a safety net. The tray (ksni) talks DBus
+# directly in pure Rust, so no appindicator/xdo libraries are needed.
+depends = "$auto, libgtk-4-1"
 assets = [
     ["target/release/tinypipe-linux", "usr/bin/tinypipe-linux", "755"],
     ["resources/app.tinypipe.desktop", "usr/share/applications/app.tinypipe.desktop", "644"],
@@ -99,5 +110,3 @@ assets = [
 
 [package.metadata.generate-rpm.requires]
 gtk4 = "*"
-libayatana-appindicator-gtk3 = "*"
-libxdo = "*"
