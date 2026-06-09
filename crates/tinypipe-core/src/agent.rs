@@ -727,7 +727,8 @@ async fn run_session(
     // relay it ships its Hello over the WS; `handle_inbound` resets state,
     // adopts the peer's caps, and replies with our Hello.
     // A fresh Hello later means the client reconnected — we reset again.
-    let mut driver = ClipDriver::new(Arc::clone(&bridge));
+    let driver_bridge: Arc<dyn crate::clipboard::ClipboardSink> = bridge.clone();
+    let mut driver = ClipDriver::new(driver_bridge);
     let (tick_tx, mut tick_rx) = mpsc::unbounded_channel::<()>();
     let watcher = match bridge.spawn_watcher(tick_tx) {
         Ok(h) => Some(h),
@@ -805,10 +806,17 @@ async fn run_session(
                 }
             }
 
-            // 3. A pulled inbound stream finished → apply it to the clipboard.
+            // 3. A pulled inbound stream reported its outcome → hand it to the
+            //    planner. On success the planner applies the whole clipboard
+            //    item once every flavor is in; on failure it drops that one
+            //    flavor so the rest of the item can still apply.
             Some(done) = completed_rx.recv() => {
-                if let Some(bytes) = done.bytes {
-                    driver.apply(&done.meta.mime, bytes);
+                match (done.success, done.bytes) {
+                    (true, Some(bytes)) => driver.on_stream_complete(done.stream_id, bytes),
+                    // File-sink success carries no in-memory bytes; clipboard
+                    // streams are always Mem sinks, so this is unreachable today.
+                    (true, None) => {}
+                    (false, _) => driver.on_stream_failed(done.stream_id),
                 }
             }
 

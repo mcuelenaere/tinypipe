@@ -71,12 +71,21 @@ pub struct ItemMeta {
     pub file_name: Option<String>,
 }
 
-/// A fully-received inbound stream. `bytes` is `Some` for in-memory sinks
-/// (clipboard); a file sink writes to disk and returns `None`.
+/// The terminal report for an inbound stream — emitted on success AND on
+/// failure, so the consumer can stop waiting on a stream that died. `stream_id`
+/// is the receiver-side id from [`StreamEngine::open_inbound`], used to route
+/// the result back to whatever pulled it (e.g. a clipboard slot).
+///
+/// On `success`: `bytes` is `Some` for an in-memory sink (clipboard) and `None`
+/// for a file sink (bytes are on disk). On failure (`success == false`) — a
+/// decode error, the declared-size cap, a non-success `StreamClose`, or
+/// cancellation — `bytes` is always `None`.
 #[derive(Debug)]
 pub struct Completed {
+    pub stream_id: u32,
     pub meta: ItemMeta,
     pub bytes: Option<Vec<u8>>,
+    pub success: bool,
 }
 
 /// Where outbound bytes come from. (File arrives with the file features.)
@@ -389,12 +398,54 @@ async fn run_inbound(
             (Box::new(MemSink::new(buf.clone(), cap)), Some(buf))
         }
     };
+
+    // Always report a terminal outcome so the receiver never waits forever on a
+    // stream that errored or was closed without success.
+    let (success, bytes) = match run_inbound_inner(
+        stream_id,
+        compression,
+        size,
+        writer,
+        result,
+        &mut rx,
+        &out_tx,
+    )
+    .await
+    {
+        Ok(bytes) => (true, bytes),
+        Err(()) => (false, None),
+    };
+    let _ = completed_tx
+        .send(Completed {
+            stream_id,
+            meta,
+            bytes,
+            success,
+        })
+        .await;
+}
+
+/// Decode inbound frames into the sink. `Ok(bytes)` on a clean `Complete`
+/// close (`bytes` is `Some` for an in-memory sink); `Err(())` on any failure —
+/// decoder build, decode/write error, the sink's cap, a truncated stream, a
+/// non-success close, or the frame channel closing early (cancellation).
+/// Failures while the sender is still streaming also send a `StreamCancel`
+/// so it stops pushing into the void.
+async fn run_inbound_inner(
+    stream_id: u32,
+    compression: Compression,
+    size: u64,
+    writer: BoxWrite,
+    result: Option<Arc<Mutex<Vec<u8>>>>,
+    rx: &mut mpsc::Receiver<InboundMsg>,
+    out_tx: &mpsc::Sender<Envelope>,
+) -> Result<Option<Vec<u8>>, ()> {
     let mut decoder = match decode_writer(compression, writer) {
         Ok(d) => d,
         Err(e) => {
             warn!(stream_id, error = %e, "inbound decoder build failed");
             let _ = out_tx.send(stream_cancel(stream_id)).await;
-            return;
+            return Err(());
         }
     };
 
@@ -407,13 +458,13 @@ async fn run_inbound(
                 if let Err(e) = decoder.write_all(&data).await {
                     warn!(stream_id, error = %e, "inbound decode/write failed; cancelling");
                     let _ = out_tx.send(stream_cancel(stream_id)).await;
-                    return;
+                    return Err(());
                 }
             }
             InboundMsg::Close(stream_close::Status::StreamStatusComplete) => {
                 if let Err(e) = decoder.shutdown().await {
                     warn!(stream_id, error = %e, "inbound finalize failed; dropping");
-                    return;
+                    return Err(());
                 }
                 let bytes = result.map(|b| std::mem::take(&mut *b.lock().unwrap()));
                 // Completeness: the decompressed length MUST equal the declared
@@ -427,20 +478,20 @@ async fn run_inbound(
                             size,
                             "inbound length != declared size; dropping"
                         );
-                        return;
+                        return Err(());
                     }
                 }
                 debug!(stream_id, "inbound stream complete");
-                let _ = completed_tx.send(Completed { meta, bytes }).await;
-                return;
+                return Ok(bytes);
             }
             InboundMsg::Close(other) => {
                 warn!(stream_id, status = ?other, "inbound stream closed without success");
-                return;
+                return Err(());
             }
         }
     }
     trace!(stream_id, "inbound stream cancelled");
+    Err(())
 }
 
 fn close(stream_id: u32, status: stream_close::Status) -> Envelope {
@@ -596,10 +647,15 @@ mod tests {
             Message::StreamCancel(c) => assert_eq!(c.stream_id, id),
             other => panic!("expected StreamCancel, got {other:?}"),
         }
-        assert!(
-            done_rx.try_recv().is_err(),
-            "oversized stream must not complete"
-        );
+        // The terminal report still arrives — as a failure, so the consumer
+        // can stop waiting on this stream.
+        let done = tokio::time::timeout(Duration::from_secs(1), done_rx.recv())
+            .await
+            .expect("failure report arrives within timeout")
+            .expect("a Completed report");
+        assert_eq!(done.stream_id, id);
+        assert!(!done.success, "oversized stream must report failure");
+        assert!(done.bytes.is_none());
     }
 
     #[tokio::test]
@@ -617,11 +673,15 @@ mod tests {
         eng.on_data(id, vec![0u8; 50]).await; // 50 of a declared 100
         eng.on_close(id, stream_close::Status::StreamStatusComplete)
             .await;
-        let res = tokio::time::timeout(Duration::from_millis(300), done_rx.recv()).await;
+        let done = tokio::time::timeout(Duration::from_secs(1), done_rx.recv())
+            .await
+            .expect("failure report arrives within timeout")
+            .expect("a Completed report");
         assert!(
-            res.is_err(),
-            "truncated stream must not be reported complete"
+            !done.success,
+            "truncated stream must report failure, not success"
         );
+        assert!(done.bytes.is_none());
     }
 
     #[tokio::test]

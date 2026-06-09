@@ -22,8 +22,8 @@ pub mod transport;
 pub use agent::{Agent, AgentError, AgentStateKind, AgentStateView};
 pub use clip::ClipDriver;
 pub use clipboard::{
-    ClipboardBridge, ClipboardError, Representation, WatcherHandle, MIME_IMAGE_PNG, MIME_TEXT_HTML,
-    MIME_TEXT_PLAIN, MIME_URI_LIST,
+    ClipboardBridge, ClipboardError, ClipboardSink, Representation, WatcherHandle, MIME_IMAGE_PNG,
+    MIME_TEXT_HTML, MIME_TEXT_PLAIN, MIME_URI_LIST,
 };
 pub use discovery::{is_usb_link_local, Candidate};
 pub use secrets::{KeyringStore, TokenStore, TokenStoreError};
