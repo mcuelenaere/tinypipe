@@ -35,7 +35,7 @@ Full spec lives in [`crates/tinypipe-protocol/`](crates/tinypipe-protocol/).
 | [`crates/tinypipe-protocol`](crates/tinypipe-protocol/) | Wire protocol — proto3 schema, generated Rust bindings, token format, compression, MIME helpers. **Authoritative for the protocol.**          |
 | [`crates/tinypipe-core`](crates/tinypipe-core/)         | Agent runtime — mDNS discovery, TLS+WS transport, clipboard offer/request state machine, OS clipboard bridge, keychain token, autostart.      |
 | [`platforms/macos`](platforms/macos/)                   | SwiftUI menu-bar app driven by `tinypipe-core` via [swift-bridge](https://github.com/chinedufn/swift-bridge) FFI.                             |
-| [`platforms/linux`](platforms/linux/)                   | GTK4 windows + `tray-icon` (libayatana-appindicator) tray agent.                                                                              |
+| [`platforms/linux`](platforms/linux/)                   | GTK4 windows + pure-Rust StatusNotifierItem (`ksni`) tray agent.                                                                              |
 | [`platforms/windows`](platforms/windows/)               | Win32 tray agent on `native-windows-gui`.                                                                                                     |
 
 The two `crates/*` library crates build cross-platform; the three `platforms/*` binaries are excluded from the workspace default build because each only makes sense on its own target.
@@ -59,7 +59,7 @@ The platform apps — see each platform's README for prerequisites and details:
 open platforms/macos/TinypipeApp.xcodeproj         # …or build via ./platforms/macos/scripts/build-app.sh
 ```
 
-**Linux** ([platforms/linux/README.md](platforms/linux/README.md)) — GTK4 + libayatana-appindicator:
+**Linux** ([platforms/linux/README.md](platforms/linux/README.md)) — GTK4 + a pure-Rust StatusNotifierItem tray (`ksni`):
 
 ```bash
 cargo run -p tinypipe-linux
