@@ -117,7 +117,7 @@ its *local* OS drag machinery so the gesture looks native there). Bytes do
 - `DRAG_STATUS_CANCELLED` — aborted (Esc, or released over no valid target). The
   proxy tears down its OS drag; no streams open.
 
-The cursor itself rides JetKVM's HID input channel, **out-of-band of this
+The cursor itself rides the KVM's HID input channel, **out-of-band of this
 protocol** — `DragEnd` only correlates the operator's release with the
 host_bridge transfer.
 

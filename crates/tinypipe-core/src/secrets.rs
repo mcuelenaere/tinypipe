@@ -1,9 +1,9 @@
 //! Persistent pairing-token storage backed by the OS keychain.
 //!
 //! Service identifier: `app.tinypipe.token`. Account identifier: the
-//! JetKVM device serial (from USB iSerialNumber). The 32 raw token bytes
+//! KVM device serial (from USB iSerialNumber). The 32 raw token bytes
 //! are stored as their RFC 4648 base32 encoding (52 ASCII chars without
-//! padding) — same canonical form the JetKVM web UI displays.
+//! padding) — same canonical form the device's web UI displays.
 //!
 //! Backend: `keyring-core`'s [`Entry`](keyring_core::Entry) API over one
 //! native store crate per platform — macOS legacy Keychain
@@ -33,7 +33,7 @@ use tinypipe_protocol::TOKEN_LEN;
 pub const DEFAULT_SERVICE: &str = "app.tinypipe.token";
 
 /// Account identifier used by the Phase-0 stub before discovery is wired up.
-/// Phase 5 (Agent rebuild) rewrites the keychain account to be the JetKVM
+/// Phase 5 (Agent rebuild) rewrites the keychain account to be the KVM
 /// device id surfaced by `/info`; this constant disappears at that point.
 pub const PENDING_SERIAL_PLACEHOLDER: &str = "pending";
 

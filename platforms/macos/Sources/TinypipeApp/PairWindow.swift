@@ -1,10 +1,10 @@
 //
 //  PairWindow.swift
 //  Single focused text field that captures the 52-char base32 token the
-//  JetKVM types via its USB HID keyboard. This is the highest-stakes window
-//  in the app — the TextField MUST have keyboard focus when the JetKVM web
-//  UI's "Type token to host" button is clicked, otherwise keystrokes land
-//  in the wrong place.
+//  KVM device types via its USB HID keyboard. This is the highest-stakes
+//  window in the app — the TextField MUST have keyboard focus when the KVM
+//  web UI's "Type token to host" button is clicked, otherwise keystrokes
+//  land in the wrong place.
 //
 
 import AppKit
@@ -21,14 +21,14 @@ struct PairWindow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Pair with JetKVM")
+            Text("Pair with KVM device")
                 .font(.title2)
                 .bold()
 
             Text(
-                "Click \"Type token to host\" on the JetKVM web UI now. The "
-                    + "JetKVM will type the 52-character pairing code into the "
-                    + "field below. You can also paste it manually."
+                "Click \"Type token to host\" on your KVM device's web UI now. "
+                    + "The device will type the 52-character pairing code into "
+                    + "the field below. You can also paste it manually."
             )
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
@@ -87,8 +87,8 @@ struct PairWindow: View {
         )
     }
 
-    /// Heuristic: "the JetKVM probably finished typing" — 52 base32 chars,
-    /// or 52+ once hyphens are stripped.
+    /// Heuristic: "the KVM device probably finished typing" — 52 base32
+    /// chars, or 52+ once hyphens are stripped.
     private func looksDone(_ text: String) -> Bool {
         let stripped = text.replacingOccurrences(of: "-", with: "")
         return stripped.count >= 52

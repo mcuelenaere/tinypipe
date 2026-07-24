@@ -100,7 +100,7 @@ public final class AgentObservable {
 
     public var statusLabel: String {
         switch stateKind {
-        case .absent: return "JetKVM not detected"
+        case .absent: return "KVM device not detected"
         case .pairing: return "Waiting for pairing"
         case .connecting: return "Connecting…"
         case .authenticated: return "Connected"
@@ -183,7 +183,7 @@ public final class AgentObservable {
 
         // Pause mDNS browsing while connected, resume on disconnect.
         // Once Authenticated we don't need more candidates; and the
-        // JetKVM advertises its agent service send-only, so any browse/
+        // device advertises its relay service send-only, so any browse/
         // resolve we keep running just emits queries that never get
         // answered (they'd retransmit on mDNS backoff). Edge-triggered
         // on the Authenticated boundary so we don't churn start/cancel

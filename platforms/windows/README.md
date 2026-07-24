@@ -16,7 +16,7 @@ Right-click (or left-click) the tray icon to see status + menu items.
 
 ## First-connect firewall prompt
 
-On first connect Windows opens the **"Set Network Location"** dialog ("Public", "Private", or "Domain") for the new USB-Ethernet interface. Pick **Private** — the Public firewall profile blocks outbound to non-standard ports by default and would silently break discovery. The JetKVM relay itself is point-to-point and unreachable from outside the host, so Private is also correct security-wise.
+On first connect Windows opens the **"Set Network Location"** dialog ("Public", "Private", or "Domain") for the new USB-Ethernet interface. Pick **Private** — the Public firewall profile blocks outbound to non-standard ports by default and would silently break discovery. The KVM relay itself is point-to-point and unreachable from outside the host, so Private is also correct security-wise.
 
 > Note: the Windows side of `if_nametoindex` / `if_indextoname` (used to resolve a discovery candidate's `scope_id` into an interface name) is still a TODO — it currently returns `None` on Windows. Single-NIC IPv6 setups still work because the kernel can route scope-0 outbound connects.
 
@@ -69,5 +69,5 @@ OSS program once the repo is registered (`SIGNPATH_API_TOKEN` secret + the
 
 ## Open follow-ups
 
-- Real `pair_window.rs`: `nwg::TextInput` for the token + Submit, focused on open so the JetKVM web UI's "Type token to host" feature lands its keystrokes in the right place.
+- Real `pair_window.rs`: `nwg::TextInput` for the token + Submit, focused on open so the KVM web UI's "Type token to host" feature lands its keystrokes in the right place.
 - Real `settings_window.rs`: status read-out, autostart checkbox driving `agent.set_autostart`, "Forget pairing token" button.

@@ -1,9 +1,10 @@
-// JetKVM host-agent ↔ client wire protocol.
+// tinypipe host-agent ↔ client wire protocol.
 //
 // Each WebSocket binary frame relayed between the host-side agent (tinypipe)
-// and the JetKVM client (web UI, or a native client such as Regi) is one
-// serialized `Envelope`. The JetKVM relay forwards these frames opaquely —
-// it never decodes them. Both endpoints implement this schema directly.
+// and the KVM client (the device's web UI, or a native client such as Regi)
+// is one serialized `Envelope`. The relay on the KVM device forwards these
+// frames opaquely — it never decodes them. Both endpoints implement this
+// schema directly.
 //
 // Two features share one transport:
 //   - FEATURE_CLIPBOARD_V1 — clipboard sync (ClipboardOffer).
@@ -20,7 +21,7 @@
 
 syntax = "proto3";
 
-package jetkvm.agent.v1;
+package tinypipe.v1;
 
 // Compression algorithm for a representation's bytes (inline or streamed).
 // Negotiated: each side advertises in `Hello.supported_compressions` what it

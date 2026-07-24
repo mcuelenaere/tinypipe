@@ -1,8 +1,8 @@
-//! Pair-with-JetKVM window.
+//! Pair-with-KVM window.
 //!
 //! Small Win32 dialog with a focused `nwg::TextInput` for the 52-character
 //! base32 token, plus Submit / Cancel buttons. The input MUST have keyboard
-//! focus while the JetKVM web UI's "Type token to host" feature streams
+//! focus while the KVM web UI's "Type token to host" feature streams
 //! its keystrokes, otherwise they land in the wrong window.
 
 use std::cell::RefCell;
@@ -27,7 +27,7 @@ pub struct PairUi {
     window: nwg::Window,
 
     #[nwg_control(
-        text: "Pair with JetKVM",
+        text: "Pair with KVM device",
         position: (20, 15),
         size: (420, 22),
         font: Some(&data.bold),
@@ -38,7 +38,7 @@ pub struct PairUi {
     bold: nwg::Font,
 
     #[nwg_control(
-        text: "Click \"Type token to host\" on the JetKVM web UI, or paste the 52-character token below.",
+        text: "Click \"Type token to host\" on your KVM device's web UI, or paste the 52-character token below.",
         position: (20, 45),
         size: (420, 40),
     )]

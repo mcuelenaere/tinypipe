@@ -34,7 +34,7 @@
 
         <Package Id="*"
             Keywords="Installer"
-            Description="tinypipe clipboard-sync agent for JetKVM"
+            Description="tinypipe clipboard-sync agent for KVM devices"
             Manufacturer="tinypipe contributors"
             InstallerVersion="450"
             Languages="1033"
@@ -66,7 +66,7 @@
                 <Component Id="StartMenuShortcut" Guid="*">
                     <Shortcut Id="AppShortcut"
                         Name="tinypipe"
-                        Description="Clipboard-sync agent for JetKVM"
+                        Description="Clipboard-sync agent for KVM devices"
                         Target="[APPLICATIONFOLDER]tinypipe-windows.exe"
                         WorkingDirectory="APPLICATIONFOLDER"
                         Icon="ProductICO"/>

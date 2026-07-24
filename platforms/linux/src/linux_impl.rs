@@ -234,7 +234,7 @@ fn setup(app: &Application) -> Result<()> {
 
 fn status_label(kind: &AgentStateKind) -> &'static str {
     match kind {
-        AgentStateKind::Absent => "JetKVM not detected",
+        AgentStateKind::Absent => "KVM device not detected",
         AgentStateKind::Pairing => "Waiting for pairing",
         AgentStateKind::Connecting => "Connecting…",
         AgentStateKind::Authenticated => "Connected",

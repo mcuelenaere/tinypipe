@@ -4,8 +4,8 @@ This document covers everything about the wire that isn't a per-message rule (th
 
 ## Framing
 
-- **Each WebSocket binary frame** carries one serialized `Envelope` (proto3, package `jetkvm.agent.v1`).
-- The WebSocket itself lives between agent and JetKVM (over TLS on CDC-NCM); a separate WebRTC data channel labelled `host_bridge` carries the same bytes between JetKVM and the JetKVM client. The relay copies bytes verbatim between the two transports, so the protocol is end-to-end between agent and client.
+- **Each WebSocket binary frame** carries one serialized `Envelope` (proto3, package `tinypipe.v1`).
+- The WebSocket itself lives between agent and KVM device (over TLS on CDC-NCM); a separate WebRTC data channel labelled `host_bridge` carries the same bytes between the device and the KVM client. The relay copies bytes verbatim between the two transports, so the protocol is end-to-end between agent and client.
 - **Frame size cap: 64 KiB (65 536 bytes).** The relay forwards each WS frame as exactly one WebRTC `host_bridge` data-channel send, and browsers negotiate an SCTP `max-message-size` of 256 KiB (Chromium) at best — 64 KiB is the RFC 8841 universal default every conformant peer accepts. The relay closes the WS with code `1009 Message Too Big` on any oversize frame. Endpoints SHOULD self-enforce well below this cap; an offer with too much inline data is misbehaviour the relay can't gracefully report through the application layer. For response-side overflow, the sender returns `STATUS_TOO_LARGE` instead of attempting the oversize frame. Application-layer fragmentation (splitting a representation larger than the cap across multiple Envelopes) is not yet specified — payloads that don't fit in one frame are simply reported as `STATUS_TOO_LARGE`.
 
 ## Connection lifecycle
@@ -23,7 +23,7 @@ client ships its Hello → agent replies with its Hello
 clipboard events flow as Offer / Request / Response
         │
         ▼
-either side closes the WS, OR the JetKVM relay forces a close
+either side closes the WS, OR the relay forces a close
 ```
 
 The agent MUST NOT send `Hello` on WS-open and MUST reply to every inbound `Hello` from the client — see the comment on `Hello` in [`agent.proto`](../proto/agent.proto) for why.

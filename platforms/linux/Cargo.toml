@@ -16,7 +16,7 @@ tinypipe-core = { path = "../../crates/tinypipe-core" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
-# In-process pure-Rust mDNS browser for the `_jetkvm-agent._tcp.local`
+# In-process pure-Rust mDNS browser for the `_tinypipe-relay._tcp.local`
 # service. Opens its own UDP 5353 socket rather than going through
 # Avahi — keeps the dependency story simple (no avahi-daemon required)
 # at the cost of duplicating multicast subscribes. Linux's firewall
@@ -72,7 +72,7 @@ maintainer = "Maurus Cuelenaere <maurus@delta.app>"
 copyright = "tinypipe contributors"
 section = "utils"
 priority = "optional"
-extended-description = "Host-side clipboard-sync agent for JetKVM. Runs as a GTK system-tray app, discovers JetKVM devices over the USB-Ethernet link, and mirrors the clipboard bidirectionally with remote operators."
+extended-description = "Host-side clipboard-sync agent for KVM devices. Runs as a GTK system-tray app, discovers KVM devices over the USB-Ethernet link, and mirrors the clipboard bidirectionally with remote operators."
 # `$auto` (dpkg-shlibdeps) already detects most of these from the linked
 # binary; listed explicitly as a safety net. The tray (ksni) talks DBus
 # directly in pure Rust, so no appindicator/xdo libraries are needed.
@@ -93,7 +93,7 @@ assets = [
 
 [package.metadata.generate-rpm]
 name = "tinypipe"
-summary = "Host-side clipboard-sync agent for JetKVM (GTK tray app)"
+summary = "Host-side clipboard-sync agent for KVM devices (GTK tray app)"
 assets = [
     { source = "target/release/tinypipe-linux", dest = "/usr/bin/tinypipe-linux", mode = "755" },
     { source = "platforms/linux/resources/app.tinypipe.desktop", dest = "/usr/share/applications/app.tinypipe.desktop", mode = "644" },

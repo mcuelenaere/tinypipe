@@ -108,7 +108,7 @@ mod ffi {
 ///
 /// `candidate_tx` is held so [`Self::add_candidate`] (called by Swift's
 /// `Discovery` class when `NWBrowser`/`DNSServiceBrowse` resolves a new
-/// JetKVM) can push into the same channel the agent's supervisor is
+/// KVM device) can push into the same channel the agent's supervisor is
 /// pulling from. Capacity 32 — plenty for typical discovery rates; we
 /// drop on overflow rather than block Swift's discovery queue.
 pub struct AgentHandle {
@@ -205,7 +205,7 @@ impl AgentHandle {
         }
     }
 
-    /// Push a discovered JetKVM candidate from Swift's `Discovery` into
+    /// Push a discovered KVM candidate from Swift's `Discovery` into
     /// the supervisor. Empty string on success; error message on bad
     /// address / closed channel.
     ///
@@ -213,7 +213,7 @@ impl AgentHandle {
     /// (e.g. `"fe80::02ab:cdff:fe12:3456"`). The interface index goes
     /// in `scope_id` separately. We filter to `fe80::/10` here — any
     /// non-link-local advertisement is silently dropped, since the
-    /// JetKVM relay only binds to its USB-side link-local address.
+    /// relay only binds to its USB-side link-local address.
     pub fn add_candidate(
         &self,
         scope_id: u32,
