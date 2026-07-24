@@ -139,7 +139,10 @@ fn run(tx: mpsc::Sender<Candidate>) -> WinResult<()> {
     ))?;
 
     watcher.Start()?;
-    info!(service = "_tinypipe-relay._tcp", "WinRT mDNS watcher started");
+    info!(
+        service = "_tinypipe-relay._tcp",
+        "WinRT mDNS watcher started"
+    );
 
     // Park forever. The WinRT runtime delivers `Added` events on its
     // own thread pool; the watcher keeps itself alive through its

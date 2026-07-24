@@ -512,16 +512,18 @@ async fn supervisor_loop(
                 hub.update(|s| {
                     s.kind = AgentStateKind::Pairing;
                     s.device_serial = candidate.device_id.clone();
-                    s.last_message =
-                        Some("The KVM device rejected the pairing token. Re-pair via the web UI.".into());
+                    s.last_message = Some(
+                        "The KVM device rejected the pairing token. Re-pair via the web UI.".into(),
+                    );
                 });
                 continue;
             }
             Err(TransportError::Forbidden) => {
                 hub.update(|s| {
                     s.kind = AgentStateKind::Absent;
-                    s.last_message =
-                        Some("clipboard_sync is disabled on the KVM device (toggle in web UI).".into());
+                    s.last_message = Some(
+                        "clipboard_sync is disabled on the KVM device (toggle in web UI).".into(),
+                    );
                 });
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
@@ -559,7 +561,8 @@ async fn supervisor_loop(
                 hub.update(|s| {
                     s.kind = AgentStateKind::Pairing;
                     s.device_serial = candidate.device_id.clone();
-                    s.last_message = Some("The KVM device rotated the token; please re-pair.".into());
+                    s.last_message =
+                        Some("The KVM device rotated the token; please re-pair.".into());
                 });
             }
             SessionExit::ClipboardSyncDisabled => {
