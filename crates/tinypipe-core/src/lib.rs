@@ -15,6 +15,7 @@ pub mod autostart;
 pub mod clip;
 pub mod clipboard;
 pub mod discovery;
+pub mod files;
 pub mod secrets;
 pub mod stream;
 pub mod transport;
@@ -26,5 +27,6 @@ pub use clipboard::{
     MIME_TEXT_HTML, MIME_TEXT_PLAIN, MIME_URI_LIST,
 };
 pub use discovery::{is_usb_link_local, Candidate};
+pub use files::{sanitize_file_name, FileError};
 pub use secrets::{KeyringStore, TokenStore, TokenStoreError};
 pub use stream::{Completed, ItemMeta, Sink, Source, StreamEngine, StreamError};

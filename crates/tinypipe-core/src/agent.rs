@@ -814,31 +814,32 @@ async fn run_session(
             //    item once every flavor is in; on failure it drops that one
             //    flavor so the rest of the item can still apply.
             Some(done) = completed_rx.recv() => {
-                match (done.success, done.bytes) {
-                    (true, Some(bytes)) => driver.on_stream_complete(done.stream_id, bytes),
-                    // File-sink success carries no in-memory bytes; clipboard
-                    // streams are always Mem sinks, so this is unreachable today.
-                    (true, None) => {}
-                    (false, _) => driver.on_stream_failed(done.stream_id),
+                match (done.success, done.bytes, done.path) {
+                    // A content form: bytes in hand.
+                    (true, Some(bytes), _) => driver.on_stream_complete(done.stream_id, bytes),
+                    // A file: already committed to disk by the streaming layer.
+                    (true, None, Some(path)) => driver.on_stream_file_complete(done.stream_id, path),
+                    (true, None, None) => {
+                        warn!(stream_id = done.stream_id, "stream reported success with no payload");
+                        driver.on_stream_failed(done.stream_id);
+                    }
+                    (false, ..) => driver.on_stream_failed(done.stream_id),
                 }
             }
 
             // 4. Local clipboard change → ClipboardOffer.
             Some(()) = tick_rx.recv() => {
-                match bridge.read_representations() {
-                    Ok(reps) => {
-                        // Filter out reps the inbound apply just wrote.
-                        let reps: Vec<_> = reps
-                            .into_iter()
-                            .filter(|r| !driver.should_suppress(r))
-                            .collect();
-                        if let Some(env) = driver.build_offer(reps).await {
+                match bridge.read_snapshot() {
+                    Ok(flavors) => {
+                        // Drop anything that's an echo of the inbound apply.
+                        let flavors = driver.filter_suppressed(flavors);
+                        if let Some(env) = driver.build_offer(flavors).await {
                             if out_tx.send(env).await.is_err() {
                                 break 'session SessionExit::Reconnect;
                             }
                         }
                     }
-                    Err(e) => warn!(error = %e, "read_representations failed"),
+                    Err(e) => warn!(error = %e, "reading the clipboard failed"),
                 }
             }
 
@@ -955,8 +956,14 @@ async fn handle_inbound(
             // as pull requests. Open an inbound stream for each and ask the
             // peer to send it.
             for req in driver.handle_offer(offer).await {
+                // A file goes to disk under the directory the planner picked; a
+                // content form is collected in memory.
+                let sink = match &req.dest_dir {
+                    Some(dir) => Sink::File { dir: dir.clone() },
+                    None => Sink::Mem,
+                };
                 let stream_id =
-                    engine.open_inbound(req.compression, req.size, req.meta.clone(), Sink::Mem);
+                    engine.open_inbound(req.compression, req.size, req.meta.clone(), sink);
                 out_tx
                     .send(driver.stream_open_for(&req, stream_id))
                     .await

@@ -94,6 +94,38 @@ happens once the relay stops draining the agent WS.
 > drains), so a fast sender can't buffer unboundedly inside the relay. This is
 > the symmetric pacing the client→agent upload path already does.
 
+## Receiving files
+
+`file_name` and `size` are **peer-supplied and untrusted**. Every endpoint that
+writes a received representation to disk MUST enforce the following — a
+conforming sender never trips these, so rejecting is always safe:
+
+- **Name** — treat `file_name` as exactly one path component and **reject**
+  (don't rewrite) anything else: a path separator of either flavour, `..` or
+  `.`, a colon (Windows drive-relative paths and NTFS alternate data streams),
+  control characters, a trailing dot or space (Windows silently strips them), an
+  over-long name, or a Windows reserved device name (`CON`, `NUL`, `COM1`…).
+  Check these on every platform, not just Windows: a received tree may be read
+  from one later.
+- **Placement** — write to a temp file *in the destination directory* and move
+  it into place only once the transfer completes and its length matches `size`.
+  A reader must never observe a partial file under the real name, and the move
+  must be a rename on the same filesystem, not a copy.
+- **Overwrite** — never clobber an existing file. Claim the final name
+  atomically (`O_EXCL` / `CREATE_NEW`) and disambiguate collisions with a
+  suffix; two concurrent transfers of the same name must both land.
+- **Size** — preflight `size` against free space (keeping some headroom) and
+  against an absolute per-file ceiling *before* accepting, then enforce that
+  ceiling **incrementally** while writing, so a sender that streams more than it
+  declared fails on the offending write rather than after filling the volume. A
+  transfer whose final length ≠ `size` is discarded, not published.
+- **Cleanup** — remove the partial file on any failure, on `StreamCancel`, on a
+  non-`COMPLETE` `StreamClose`, on `DragEnd{CANCELLED}`, on a superseding
+  offer, and on disconnect. Sweep temp files a crash left behind.
+
+A receiver that cannot satisfy a transfer (unsafe name, no space) SHOULD send
+`StreamCancel` rather than let the sender stream a whole file into the void.
+
 ## Clipboard supersede
 
 `ClipboardOffer.clipboard_id` is monotonic per sender. A new offer **supersedes**

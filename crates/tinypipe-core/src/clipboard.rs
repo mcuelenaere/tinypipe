@@ -14,9 +14,11 @@
 //!
 //! ## Two responsibilities
 //!
-//! 1. **Read** — [`ClipboardBridge::read_representations`] snapshots the
-//!    current OS clipboard into `(mime, bytes)` tuples filtered to the
-//!    [`tinypipe_protocol::is_async_clipboard_mime`] allow-list.
+//! 1. **Read** — [`ClipboardBridge::read_snapshot`] snapshots the current OS
+//!    clipboard into [`LocalFlavor`]s: content forms (filtered to the
+//!    [`tinypipe_protocol::is_async_clipboard_mime`] allow-list) carry their
+//!    bytes, while copied *files* are carried by path and streamed from disk
+//!    on demand — so copying a multi-gigabyte file costs no memory.
 //! 2. **Write** — [`ClipboardSink::apply_all`] writes *all* flavors of one
 //!    clipboard item onto the OS clipboard in a single atomic `set`, so the
 //!    paste target can choose the best representation. The planner
@@ -36,6 +38,7 @@
 //! gracefully.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -55,6 +58,8 @@ pub const MIME_TEXT_PLAIN: &str = "text/plain;charset=utf-8";
 pub const MIME_TEXT_HTML: &str = "text/html";
 pub const MIME_IMAGE_PNG: &str = "image/png";
 pub const MIME_URI_LIST: &str = "text/uri-list";
+/// Fallback MIME for a file whose extension we don't recognize.
+pub const MIME_OCTET_STREAM: &str = "application/octet-stream";
 
 #[derive(Error, Debug)]
 pub enum ClipboardError {
@@ -77,6 +82,17 @@ pub struct Representation {
     pub mime: String,
     /// Uncompressed bytes. Compression happens at the wire layer.
     pub bytes: Vec<u8>,
+}
+
+/// One flavor of a local clipboard snapshot.
+///
+/// Content forms carry their bytes; a copied file carries only its path, so the
+/// planner can announce it by name + size and let the streaming layer read it
+/// from disk when the peer actually pulls it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LocalFlavor {
+    Content(Representation),
+    File(PathBuf),
 }
 
 /// The write half of the OS clipboard, as the planner sees it. Keeping it a
@@ -110,9 +126,40 @@ impl ClipboardBridge {
         })
     }
 
-    /// Snapshot the OS clipboard into Async-Clipboard-API representations.
-    /// Empty result means the clipboard contains no MIMEs we forward.
-    pub fn read_representations(&self) -> Result<Vec<Representation>, ClipboardError> {
+    /// Snapshot the OS clipboard. Empty result means it holds nothing we
+    /// forward.
+    ///
+    /// A file copy wins outright: when the clipboard carries file references,
+    /// the files *are* the content, and the text flavor the OS pairs with them
+    /// is just a listing of local paths — meaningless on the peer's filesystem
+    /// and a needless disclosure of our directory layout. So a file snapshot
+    /// carries only [`LocalFlavor::File`]s.
+    pub fn read_snapshot(&self) -> Result<Vec<LocalFlavor>, ClipboardError> {
+        if self.ctx.has(ContentFormat::Files) {
+            match self.ctx.get_files() {
+                Ok(uris) => {
+                    let files: Vec<LocalFlavor> = uris
+                        .iter()
+                        .map(|u| LocalFlavor::File(path_from_uri(u)))
+                        .collect();
+                    if !files.is_empty() {
+                        trace!(files = files.len(), "clipboard holds file references");
+                        return Ok(files);
+                    }
+                }
+                Err(e) => warn!(error = %e, "clipboard claimed files but get_files failed"),
+            }
+        }
+        Ok(self
+            .read_content()?
+            .into_iter()
+            .map(LocalFlavor::Content)
+            .collect())
+    }
+
+    /// The in-memory flavors of the current clipboard, filtered to the
+    /// Async-Clipboard-API allow-list.
+    fn read_content(&self) -> Result<Vec<Representation>, ClipboardError> {
         let mut out = Vec::new();
 
         // text/plain — always try first; the OS clipboard almost always has
@@ -287,15 +334,100 @@ pub(crate) fn is_applicable_mime(mime: &str) -> bool {
 }
 
 /// Parse a `text/uri-list` body into bare file paths: trim each line, drop
-/// blanks and `#` comments, and strip a leading `file://` scheme.
+/// blanks and `#` comments, and turn each entry into a local path.
 fn parse_uri_list(bytes: &[u8]) -> Result<Vec<String>, ClipboardError> {
     let s = std::str::from_utf8(bytes)
         .map_err(|e| ClipboardError::Backend(format!("text/uri-list not UTF-8: {e}")))?;
     Ok(s.lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| l.strip_prefix("file://").unwrap_or(l).to_string())
+        .map(|l| path_from_uri(l).to_string_lossy().into_owned())
         .collect())
+}
+
+/// A `file://` URI (or a bare path) as a local path.
+///
+/// The leading slash in `file:///C:/dir/x` belongs to the URI, not the path, so
+/// it is dropped when what follows looks like a Windows drive — otherwise the
+/// result (`/C:/dir/x`) names nothing.
+fn path_from_uri(uri: &str) -> PathBuf {
+    let rest = uri.strip_prefix("file://").unwrap_or(uri);
+    // `file://host/share` (UNC) keeps its authority; only the empty-authority
+    // form reaches here with a leading slash.
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[2] == b':' && bytes[1].is_ascii_alphabetic() {
+        return PathBuf::from(&rest[1..]);
+    }
+    PathBuf::from(rest)
+}
+
+/// Render local paths as a `text/uri-list` body, the form
+/// [`ClipboardSink::apply_all`] turns back into OS file references.
+pub fn uri_list_for_paths(paths: &[PathBuf]) -> Vec<u8> {
+    let mut out = String::new();
+    for p in paths {
+        out.push_str("file://");
+        // A Windows path (`C:\dir\x`) needs the URI's leading slash and forward
+        // separators; a POSIX path is already URI-shaped.
+        let s = p.to_string_lossy().replace('\\', "/");
+        if !s.starts_with('/') {
+            out.push('/');
+        }
+        out.push_str(&s);
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+/// Best-effort MIME for a file name, by extension.
+///
+/// Only used to pick a compression codec and to label the representation, so an
+/// unknown extension falling back to `application/octet-stream` costs nothing
+/// but a missed compression opportunity.
+pub fn mime_for_file_name(name: &str) -> &'static str {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "txt" | "log" | "md" | "csv" | "ini" | "cfg" | "conf" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "application/javascript",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "yaml" | "yml" => "application/yaml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "heic" => "image/heic",
+        "tif" | "tiff" => "image/tiff",
+        "bmp" => "image/bmp",
+        "ico" => "image/vnd.microsoft.icon",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "bz2" => "application/x-bzip2",
+        "xz" => "application/x-xz",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "zst" => "application/zstd",
+        "tar" => "application/x-tar",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        _ => MIME_OCTET_STREAM,
+    }
 }
 
 /// Handle returned by [`ClipboardBridge::spawn_watcher`]. Call [`stop`] to

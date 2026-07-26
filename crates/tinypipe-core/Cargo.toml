@@ -34,6 +34,9 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 http = "1"
 async-compression = { version = "0.4.36", default-features = false, features = ["tokio", "deflate", "zstd", "brotli"] }
 pin-project-lite = "0.2.17"
+# Free-space preflight before accepting an inbound file (files.rs). Default
+# `sync` feature only: one statvfs off the async path is not worth a runtime.
+fs4 = "1"
 
 [dev-dependencies]
 clap = { version = "4", features = ["derive"] }

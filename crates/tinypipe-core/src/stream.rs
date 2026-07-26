@@ -12,11 +12,18 @@
 //!
 //! The [`StreamEngine`] is the bookkeeping front-end the session demux loop
 //! talks to: it spawns/cancels the per-stream tasks and routes inbound frames
-//! by `stream_id`. Sources/sinks are in-memory for now (`File` variants land
-//! with the file features); the wire protocol is unchanged.
+//! by `stream_id`.
+//!
+//! A [`Source`]/[`Sink`] is either in memory (a clipboard content form) or a
+//! file. File transfers never buffer the payload: bytes flow straight between
+//! the disk and the codec, so size is bounded by the destination's free space
+//! rather than RAM (see [`crate::files`] for the safety rules). The wire
+//! protocol is identical either way — a file is just a representation that
+//! carries a `file_name`.
 
 use std::collections::HashMap;
 use std::io::{self, Cursor};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -35,6 +42,8 @@ use tinypipe_protocol::v1::{
     envelope, stream_close, Compression, Envelope, StreamCancel, StreamClose, StreamData,
 };
 
+use crate::files;
+
 /// Target bytes of compressed payload per `StreamData` frame. The encoded
 /// envelope adds ~20 bytes of protobuf framing, leaving a comfortable margin
 /// under the relay's 64 KiB cap. (A read may return fewer; that's fine.)
@@ -42,12 +51,12 @@ pub const CHUNK_BYTES: usize = 63 * 1024;
 /// Bounded inbound-frame queue per stream — the reader blocks forwarding here
 /// when a slow sink falls behind, which is the backpressure signal.
 const INBOUND_QUEUE: usize = 8;
-/// Absolute ceiling on a single in-memory (clipboard) inbound representation,
-/// independent of the peer-declared `size`. The streaming sink enforces the
-/// declared `size` incrementally, but a hostile/buggy peer can declare an
-/// arbitrary `size`; this caps the actual RAM a decode can consume regardless.
-/// Large *file* transfers (Phase 2) stream to disk and will use a free-space
-/// budget instead of this RAM cap.
+/// Absolute ceiling on a single in-memory (clipboard content form) inbound
+/// representation, independent of the peer-declared `size`. The streaming sink
+/// enforces the declared `size` incrementally, but a hostile/buggy peer can
+/// declare an arbitrary `size`; this caps the actual RAM a decode can consume
+/// regardless. It does NOT apply to files — those stream to disk, bounded by
+/// [`crate::files::MAX_FILE_BYTES`] and a free-space preflight instead.
 pub const MAX_INBOUND_MEM_BYTES: usize = 256 * 1024 * 1024;
 /// Brotli encode quality (0–11). The library default is 11 — the slowest,
 /// maximum-ratio setting; fine for a few KiB of clipboard text but far too slow
@@ -76,26 +85,36 @@ pub struct ItemMeta {
 /// is the receiver-side id from [`StreamEngine::open_inbound`], used to route
 /// the result back to whatever pulled it (e.g. a clipboard slot).
 ///
-/// On `success`: `bytes` is `Some` for an in-memory sink (clipboard) and `None`
-/// for a file sink (bytes are on disk). On failure (`success == false`) — a
+/// On `success`, exactly one of `bytes` / `path` is set: `bytes` for an
+/// in-memory sink (a clipboard content form), `path` for a file sink (the
+/// committed file's final location, which may differ from the offered
+/// `file_name` if that name was taken). On failure (`success == false`) — a
 /// decode error, the declared-size cap, a non-success `StreamClose`, or
-/// cancellation — `bytes` is always `None`.
+/// cancellation — both are `None` and any partial file has been removed.
 #[derive(Debug)]
 pub struct Completed {
     pub stream_id: u32,
     pub meta: ItemMeta,
     pub bytes: Option<Vec<u8>>,
+    pub path: Option<PathBuf>,
     pub success: bool,
 }
 
-/// Where outbound bytes come from. (File arrives with the file features.)
+/// Where outbound bytes come from.
 pub enum Source {
     Mem(Vec<u8>),
+    /// Read from this path, streaming — the file is never loaded into memory.
+    File(PathBuf),
 }
 
-/// Where inbound bytes go. (File arrives with the file features.)
+/// Where inbound bytes go.
 pub enum Sink {
     Mem,
+    /// Write into `dir` under the (sanitized) [`ItemMeta::file_name`], via a
+    /// temp file that is renamed into place only once complete.
+    File {
+        dir: PathBuf,
+    },
 }
 
 type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
@@ -141,10 +160,14 @@ impl AsyncWrite for MemSink {
     }
 }
 
-fn source_reader(source: Source) -> BoxRead {
-    match source {
+/// Open the outbound byte source. Opening a file can fail (it may have been
+/// moved or deleted between the offer and the pull), so this is fallible and
+/// the caller maps the error onto a `StreamClose` status.
+async fn source_reader(source: Source) -> io::Result<BoxRead> {
+    Ok(match source {
         Source::Mem(bytes) => Box::new(Cursor::new(bytes)),
-    }
+        Source::File(path) => Box::new(tokio::fs::File::open(&path).await?),
+    })
 }
 
 /// Build the read side: source bytes → compressed bytes.
@@ -336,7 +359,22 @@ async fn run_outbound(
     compression: Compression,
     out_tx: mpsc::Sender<Envelope>,
 ) {
-    let mut reader = match encode_reader(compression, source_reader(source)) {
+    let reader = match source_reader(source).await {
+        Ok(r) => r,
+        Err(e) => {
+            // A vanished backing file gets its own status so the peer can tell
+            // "gone" from "broke while reading".
+            let status = if e.kind() == io::ErrorKind::NotFound {
+                stream_close::Status::StreamStatusNotFound
+            } else {
+                stream_close::Status::StreamStatusIoError
+            };
+            warn!(stream_id, error = %e, ?status, "outbound source unavailable");
+            let _ = out_tx.send(close(stream_id, status)).await;
+            return;
+        }
+    };
+    let mut reader = match encode_reader(compression, reader) {
         Ok(r) => r,
         Err(e) => {
             warn!(stream_id, error = %e, "outbound encoder build failed");
@@ -376,6 +414,88 @@ async fn run_outbound(
     }
 }
 
+/// Where a finished inbound stream's bytes get published, and the state needed
+/// to do it. Held by the task while the decoder writes into the matching
+/// `AsyncWrite`; dropping it without finalizing discards a partial file.
+enum Landing {
+    /// Buffer shared with the [`MemSink`] inside the decoder.
+    Mem(Arc<Mutex<Vec<u8>>>),
+    /// Temp file to rename into place once the bytes check out.
+    File(files::FileHandle),
+}
+
+/// Open the sink for an inbound stream: the `AsyncWrite` the decoder feeds, plus
+/// the [`Landing`] that turns a completed stream into its result.
+async fn open_landing(meta: &ItemMeta, sink: Sink, size: u64) -> io::Result<(BoxWrite, Landing)> {
+    match sink {
+        Sink::Mem => {
+            // The peer's `size` is untrusted, so clamp it to the absolute RAM
+            // ceiling; the sink then enforces the result incrementally.
+            let cap = size.min(MAX_INBOUND_MEM_BYTES as u64) as usize;
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            Ok((Box::new(MemSink::new(buf.clone(), cap)), Landing::Mem(buf)))
+        }
+        Sink::File { dir } => {
+            let name = meta.file_name.as_deref().ok_or_else(|| {
+                io::Error::other("file sink for a representation with no file_name")
+            })?;
+            // No RAM clamp: a file is bounded by the per-file ceiling and the
+            // destination's free space, both enforced by `files::create`.
+            let (writer, handle) = files::create(&dir, name, size)
+                .await
+                .map_err(io::Error::other)?;
+            Ok((Box::new(writer), Landing::File(handle)))
+        }
+    }
+}
+
+/// Publish a cleanly-closed stream: verify the decoded length matches the
+/// declared `size`, then take the buffer / rename the temp file into place.
+/// `None` means the transfer failed at this last step — dropping a `File`
+/// landing here removes the partial file.
+async fn finalize(
+    stream_id: u32,
+    landing: Landing,
+    size: u64,
+) -> Option<(Option<Vec<u8>>, Option<PathBuf>)> {
+    match landing {
+        Landing::Mem(buf) => {
+            let bytes = std::mem::take(&mut *buf.lock().unwrap());
+            // The sink already rejects over-runs, so this catches a truncated
+            // stream the sender wrongly marked COMPLETE.
+            if bytes.len() as u64 != size {
+                warn!(
+                    stream_id,
+                    got = bytes.len(),
+                    size,
+                    "inbound length != declared size; dropping"
+                );
+                return None;
+            }
+            Some((Some(bytes), None))
+        }
+        Landing::File(handle) => {
+            let written = handle.written();
+            if written != size {
+                warn!(
+                    stream_id,
+                    got = written,
+                    size,
+                    "inbound file length != declared size; discarding"
+                );
+                return None;
+            }
+            match handle.commit().await {
+                Ok(path) => Some((None, Some(path))),
+                Err(e) => {
+                    warn!(stream_id, error = %e, "committing inbound file failed");
+                    None
+                }
+            }
+        }
+    }
+}
+
 // A private per-task spawn entrypoint; the parameters are the task's captured
 // state, not a public API surface worth bundling into a struct.
 #[allow(clippy::too_many_arguments)]
@@ -389,57 +509,73 @@ async fn run_inbound(
     completed_tx: mpsc::Sender<Completed>,
     out_tx: mpsc::Sender<Envelope>,
 ) {
-    // Cap the decode at the declared size, clamped to the absolute RAM ceiling
-    // (the peer's `size` is untrusted). The sink enforces it incrementally.
-    let cap = size.min(MAX_INBOUND_MEM_BYTES as u64) as usize;
-    let (writer, result): (BoxWrite, Option<Arc<Mutex<Vec<u8>>>>) = match sink {
-        Sink::Mem => {
-            let buf = Arc::new(Mutex::new(Vec::new()));
-            (Box::new(MemSink::new(buf.clone(), cap)), Some(buf))
+    // A file sink can fail before a single byte arrives (unsafe name, absurd
+    // size, no free space). Tell the sender to stop rather than let it stream a
+    // whole file into the void.
+    let (writer, landing) = match open_landing(&meta, sink, size).await {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(stream_id, error = %e, "inbound sink unavailable; cancelling");
+            let _ = out_tx.send(stream_cancel(stream_id)).await;
+            let _ = completed_tx
+                .send(Completed {
+                    stream_id,
+                    meta,
+                    bytes: None,
+                    path: None,
+                    success: false,
+                })
+                .await;
+            return;
         }
+    };
+
+    // `run_inbound_inner` owns the decoder, so by the time it returns the sink
+    // (and any file it holds open) is closed — which the rename in `finalize`
+    // requires on Windows.
+    let outcome = if run_inbound_inner(stream_id, compression, writer, &mut rx, &out_tx)
+        .await
+        .is_ok()
+    {
+        finalize(stream_id, landing, size).await
+    } else {
+        // Dropping the landing unlinks a partial file.
+        drop(landing);
+        None
     };
 
     // Always report a terminal outcome so the receiver never waits forever on a
     // stream that errored or was closed without success.
-    let (success, bytes) = match run_inbound_inner(
-        stream_id,
-        compression,
-        size,
-        writer,
-        result,
-        &mut rx,
-        &out_tx,
-    )
-    .await
-    {
-        Ok(bytes) => (true, bytes),
-        Err(()) => (false, None),
+    let (success, bytes, path) = match outcome {
+        Some((bytes, path)) => (true, bytes, path),
+        None => (false, None, None),
     };
     let _ = completed_tx
         .send(Completed {
             stream_id,
             meta,
             bytes,
+            path,
             success,
         })
         .await;
 }
 
-/// Decode inbound frames into the sink. `Ok(bytes)` on a clean `Complete`
-/// close (`bytes` is `Some` for an in-memory sink); `Err(())` on any failure —
-/// decoder build, decode/write error, the sink's cap, a truncated stream, a
-/// non-success close, or the frame channel closing early (cancellation).
-/// Failures while the sender is still streaming also send a `StreamCancel`
-/// so it stops pushing into the void.
+/// Decode inbound frames into the sink until the stream closes. `Ok(())` on a
+/// clean `Complete` close; `Err(())` on any failure — decoder build, decode/write
+/// error, the sink's cap, a non-success close, or the frame channel closing
+/// early (cancellation). Failures while the sender is still streaming also send
+/// a `StreamCancel` so it stops pushing into the void.
+///
+/// Owns the decoder for its whole lifetime, so returning closes the sink — the
+/// caller can then safely rename a completed file into place.
 async fn run_inbound_inner(
     stream_id: u32,
     compression: Compression,
-    size: u64,
     writer: BoxWrite,
-    result: Option<Arc<Mutex<Vec<u8>>>>,
     rx: &mut mpsc::Receiver<InboundMsg>,
     out_tx: &mpsc::Sender<Envelope>,
-) -> Result<Option<Vec<u8>>, ()> {
+) -> Result<(), ()> {
     let mut decoder = match decode_writer(compression, writer) {
         Ok(d) => d,
         Err(e) => {
@@ -466,23 +602,8 @@ async fn run_inbound_inner(
                     warn!(stream_id, error = %e, "inbound finalize failed; dropping");
                     return Err(());
                 }
-                let bytes = result.map(|b| std::mem::take(&mut *b.lock().unwrap()));
-                // Completeness: the decompressed length MUST equal the declared
-                // size. The sink already rejects over-runs, so this catches a
-                // truncated stream the sender wrongly marked COMPLETE.
-                if let Some(b) = &bytes {
-                    if b.len() as u64 != size {
-                        warn!(
-                            stream_id,
-                            got = b.len(),
-                            size,
-                            "inbound length != declared size; dropping"
-                        );
-                        return Err(());
-                    }
-                }
                 debug!(stream_id, "inbound stream complete");
-                return Ok(bytes);
+                return Ok(());
             }
             InboundMsg::Close(other) => {
                 warn!(stream_id, status = ?other, "inbound stream closed without success");
@@ -509,6 +630,7 @@ fn stream_cancel(stream_id: u32) -> Envelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use tinypipe_protocol::v1::envelope::Message;
 
     fn meta(mime: &str) -> ItemMeta {
@@ -682,6 +804,243 @@ mod tests {
             "truncated stream must report failure, not success"
         );
         assert!(done.bytes.is_none());
+    }
+
+    // ─── File sources and sinks ─────────────────────────────────────────────
+
+    /// Scratch directory, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static SEQ: AtomicU32 = AtomicU32::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "tinypipe-stream-{}-{tag}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn file_meta(name: &str) -> ItemMeta {
+        ItemMeta {
+            mime: "application/octet-stream".into(),
+            file_name: Some(name.into()),
+        }
+    }
+
+    /// Pump every frame the sender produces into the receiver, stopping at the
+    /// close. Returns the close status the sender reported.
+    async fn pump(
+        s_out_rx: &mut mpsc::Receiver<Envelope>,
+        receiver: &mut StreamEngine,
+    ) -> Option<stream_close::Status> {
+        while let Some(env) = s_out_rx.recv().await {
+            match env.message.unwrap() {
+                Message::StreamData(d) => receiver.on_data(d.stream_id, d.data).await,
+                Message::StreamClose(c) => {
+                    let status = stream_close::Status::try_from(c.status).unwrap();
+                    receiver.on_close(c.stream_id, status).await;
+                    return Some(status);
+                }
+                other => panic!("unexpected outbound envelope: {other:?}"),
+            }
+        }
+        None
+    }
+
+    /// A file on disk streams to a file on disk, byte-exact, across every codec —
+    /// and the payload is large enough to span many frames.
+    #[tokio::test]
+    async fn roundtrip_file_to_file_all_codecs() {
+        let raw: Vec<u8> = (0..250_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 11) as u8)
+            .collect();
+        for c in [
+            Compression::None,
+            Compression::Deflate,
+            Compression::Zstd,
+            Compression::Brotli,
+        ] {
+            let src_dir = TempDir::new("src");
+            let dst_dir = TempDir::new("dst");
+            let src = src_dir.path().join("payload.bin");
+            tokio::fs::write(&src, &raw).await.unwrap();
+
+            let (s_out_tx, mut s_out_rx) = mpsc::channel::<Envelope>(8);
+            let (s_done_tx, _s_done_rx) = mpsc::channel::<Completed>(1);
+            let mut sender = StreamEngine::new(s_out_tx, s_done_tx);
+            let (r_out_tx, _r_out_rx) = mpsc::channel::<Envelope>(8);
+            let (r_done_tx, mut r_done_rx) = mpsc::channel::<Completed>(1);
+            let mut receiver = StreamEngine::new(r_out_tx, r_done_tx);
+
+            let id = receiver.open_inbound(
+                c,
+                raw.len() as u64,
+                file_meta("payload.bin"),
+                Sink::File {
+                    dir: dst_dir.path().to_path_buf(),
+                },
+            );
+            sender.start_outbound(id, Source::File(src.clone()), c);
+            pump(&mut s_out_rx, &mut receiver).await;
+
+            let done = r_done_rx.recv().await.expect("a terminal report");
+            assert!(done.success, "{c:?} file transfer should succeed");
+            assert!(done.bytes.is_none(), "{c:?} file sink returns no bytes");
+            let landed = done.path.expect("a committed path");
+            assert_eq!(landed, dst_dir.path().join("payload.bin"));
+            assert_eq!(
+                tokio::fs::read(&landed).await.unwrap(),
+                raw,
+                "{c:?} file round-trip mismatch"
+            );
+        }
+    }
+
+    /// A peer-supplied name that escapes the destination is refused before any
+    /// byte is written: the sender is cancelled and nothing lands on disk.
+    #[tokio::test]
+    async fn inbound_file_rejects_unsafe_name_and_cancels() {
+        use std::time::Duration;
+        let dst = TempDir::new("unsafe");
+        let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(8);
+        let (done_tx, mut done_rx) = mpsc::channel::<Completed>(1);
+        let mut eng = StreamEngine::new(out_tx, done_tx);
+
+        let id = eng.open_inbound(
+            Compression::None,
+            4,
+            file_meta("../escape.txt"),
+            Sink::File {
+                dir: dst.path().to_path_buf(),
+            },
+        );
+
+        let env = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .expect("a cancel arrives")
+            .expect("an envelope");
+        match env.message.unwrap() {
+            Message::StreamCancel(c) => assert_eq!(c.stream_id, id),
+            other => panic!("expected StreamCancel, got {other:?}"),
+        }
+        let done = tokio::time::timeout(Duration::from_secs(1), done_rx.recv())
+            .await
+            .expect("a failure report arrives")
+            .expect("a Completed report");
+        assert!(!done.success);
+        assert!(done.path.is_none());
+        // Neither the escape target nor any debris in the destination.
+        let mut entries = tokio::fs::read_dir(dst.path()).await.unwrap();
+        assert!(entries.next_entry().await.unwrap().is_none(), "no debris");
+    }
+
+    /// A truncated file transfer the sender wrongly marks COMPLETE must not
+    /// publish a partial file.
+    #[tokio::test]
+    async fn inbound_file_discards_truncated_transfer() {
+        use std::time::Duration;
+        let dst = TempDir::new("truncated");
+        let (out_tx, _out_rx) = mpsc::channel::<Envelope>(8);
+        let (done_tx, mut done_rx) = mpsc::channel::<Completed>(1);
+        let mut eng = StreamEngine::new(out_tx, done_tx);
+
+        let id = eng.open_inbound(
+            Compression::None,
+            100, // declared
+            file_meta("short.bin"),
+            Sink::File {
+                dir: dst.path().to_path_buf(),
+            },
+        );
+        eng.on_data(id, vec![7u8; 40]).await; // only 40 arrive
+        eng.on_close(id, stream_close::Status::StreamStatusComplete)
+            .await;
+
+        let done = tokio::time::timeout(Duration::from_secs(1), done_rx.recv())
+            .await
+            .expect("a report arrives")
+            .expect("a Completed report");
+        assert!(!done.success, "a truncated file must fail");
+        assert!(done.path.is_none());
+        assert!(
+            !dst.path().join("short.bin").exists(),
+            "no partial file published"
+        );
+        // The temp file is unlinked too.
+        let mut entries = tokio::fs::read_dir(dst.path()).await.unwrap();
+        assert!(entries.next_entry().await.unwrap().is_none(), "no debris");
+    }
+
+    /// A file that vanished between the offer and the pull closes the stream with
+    /// NOT_FOUND, distinct from a mid-read I/O failure.
+    #[tokio::test]
+    async fn outbound_missing_file_reports_not_found() {
+        use std::time::Duration;
+        let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(8);
+        let (done_tx, _done_rx) = mpsc::channel::<Completed>(1);
+        let mut eng = StreamEngine::new(out_tx, done_tx);
+        eng.start_outbound(
+            3,
+            Source::File(std::env::temp_dir().join("tinypipe-definitely-not-here.bin")),
+            Compression::None,
+        );
+        let env = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .expect("a close arrives")
+            .expect("an envelope");
+        match env.message.unwrap() {
+            Message::StreamClose(c) => {
+                assert_eq!(c.stream_id, 3);
+                assert_eq!(c.status, stream_close::Status::StreamStatusNotFound as i32);
+            }
+            other => panic!("expected StreamClose, got {other:?}"),
+        }
+    }
+
+    /// Aborting an in-flight file transfer (a superseded offer / disconnect →
+    /// `reset`) leaves no partial file behind.
+    #[tokio::test]
+    async fn reset_cleans_up_partial_inbound_file() {
+        let dst = TempDir::new("reset");
+        let (out_tx, _out_rx) = mpsc::channel::<Envelope>(8);
+        let (done_tx, _done_rx) = mpsc::channel::<Completed>(1);
+        let mut eng = StreamEngine::new(out_tx, done_tx);
+
+        let id = eng.open_inbound(
+            Compression::None,
+            1_000,
+            file_meta("aborted.bin"),
+            Sink::File {
+                dir: dst.path().to_path_buf(),
+            },
+        );
+        eng.on_data(id, vec![1u8; 100]).await;
+        eng.reset(); // aborts the task mid-transfer
+
+        // Let the aborted task's drop glue run.
+        tokio::task::yield_now().await;
+        for _ in 0..50 {
+            let mut entries = tokio::fs::read_dir(dst.path()).await.unwrap();
+            if entries.next_entry().await.unwrap().is_none() {
+                return; // cleaned up
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("aborted transfer left a partial file behind");
     }
 
     #[tokio::test]
