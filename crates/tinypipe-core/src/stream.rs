@@ -39,7 +39,8 @@ use tracing::{debug, trace, warn};
 
 use tinypipe_protocol::codec;
 use tinypipe_protocol::v1::{
-    envelope, stream_close, Compression, Envelope, StreamCancel, StreamClose, StreamData,
+    envelope, stream_close, stream_open, Compression, Envelope, StreamCancel, StreamClose,
+    StreamData, StreamOpen,
 };
 
 use crate::files;
@@ -98,6 +99,71 @@ pub struct Completed {
     pub bytes: Option<Vec<u8>>,
     pub path: Option<PathBuf>,
     pub success: bool,
+}
+
+/// Which offer, and which representation within it, a pull refers to. Becomes
+/// `StreamOpen.source` on the wire — the seam where a per-feature reference
+/// meets the shared streaming machinery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PullSource {
+    Clipboard { clipboard_id: u32, index: u32 },
+    Drag { drag_id: u32, index: u32 },
+}
+
+impl PullSource {
+    /// The peer's handle for this representation within its offer.
+    pub fn index(&self) -> u32 {
+        match self {
+            Self::Clipboard { index, .. } | Self::Drag { index, .. } => *index,
+        }
+    }
+
+    /// Build the `StreamOpen` that asks the peer to start sending it.
+    pub fn stream_open(&self, stream_id: u32) -> Envelope {
+        let source = match *self {
+            Self::Clipboard {
+                clipboard_id,
+                index,
+            } => stream_open::Source::ClipboardItem(stream_open::ClipboardItem {
+                clipboard_id,
+                index,
+            }),
+            Self::Drag { drag_id, index } => {
+                stream_open::Source::DragItem(stream_open::DragItem { drag_id, index })
+            }
+        };
+        codec::envelope_with(envelope::Message::StreamOpen(StreamOpen {
+            stream_id,
+            source: Some(source),
+        }))
+    }
+}
+
+/// A representation the peer offered that we've decided to pull. Feature
+/// adapters produce these; the session loop turns each into a
+/// [`StreamEngine::open_inbound`] plus the matching `StreamOpen`.
+pub struct PullReq {
+    pub source: PullSource,
+    /// The adapter's own collection position for this representation. Routing
+    /// keys on this, never on the peer-supplied index, so a malformed offer
+    /// that reuses an index can't strand a slot.
+    pub slot: usize,
+    pub compression: Compression,
+    pub size: u64,
+    pub meta: ItemMeta,
+    /// `Some` ⇒ a file, whose bytes go to disk under this directory (the session
+    /// builds a [`Sink::File`]); `None` ⇒ a content form collected in memory.
+    pub dest_dir: Option<PathBuf>,
+}
+
+impl PullReq {
+    /// The sink this pull's bytes belong in.
+    pub fn sink(&self) -> Sink {
+        match &self.dest_dir {
+            Some(dir) => Sink::File { dir: dir.clone() },
+            None => Sink::Mem,
+        }
+    }
 }
 
 /// Where outbound bytes come from.
@@ -349,6 +415,20 @@ impl StreamEngine {
     pub async fn on_close(&mut self, stream_id: u32, status: stream_close::Status) {
         if let Some(h) = self.inbound.remove(&stream_id) {
             let _ = h.tx.send(InboundMsg::Close(status)).await;
+        }
+    }
+
+    /// Abort a stream *we* opened — a user cancel, a rejected drop, a cancelled
+    /// drag. Aborting the task drops its sink, which unlinks any partial file;
+    /// the peer is asked to stop sending so it doesn't stream into the void.
+    ///
+    /// No `Completed` is reported: the caller already knows this stream is over,
+    /// and the task is gone before it could send one.
+    pub async fn cancel_inbound(&mut self, stream_id: u32, out_tx: &mpsc::Sender<Envelope>) {
+        if let Some(h) = self.inbound.remove(&stream_id) {
+            h.task.abort();
+            debug!(stream_id, "inbound stream cancelled locally");
+            let _ = out_tx.send(stream_cancel(stream_id)).await;
         }
     }
 }

@@ -39,6 +39,7 @@
 //! [`Agent::state_version`] / [`Agent::wake_state_waiters`] trio for
 //! push-driven UIs.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -50,16 +51,17 @@ use tracing::{info, trace, warn};
 
 use tinypipe_protocol::{decode_token, TokenError, TOKEN_LEN};
 
-use tinypipe_protocol::v1::{envelope, stream_close, Envelope, Feature};
+use tinypipe_protocol::v1::{envelope, stream_close, stream_open, Envelope, Feature};
 
 use crate::autostart;
 use crate::clip::{ClipDriver, StreamOpenOutcome};
 use crate::clipboard::ClipboardBridge;
 use crate::discovery::Candidate;
+use crate::drag::{DragDriver, DragEndOutcome, DragError, PendingDrop};
 use crate::secrets::{
     KeyringStore, TokenStore, TokenStoreError, DEFAULT_SERVICE, PENDING_SERIAL_PLACEHOLDER,
 };
-use crate::stream::{Completed, Sink, StreamEngine};
+use crate::stream::{Completed, PullReq, StreamEngine};
 use crate::transport::{self, ConnSink, Connection, TransportError};
 
 #[derive(Error, Debug)]
@@ -72,6 +74,10 @@ pub enum AgentError {
     DecodeToken(#[from] TokenError),
     #[error("agent supervisor channel closed")]
     SupervisorGone,
+    #[error("drag: {0}")]
+    Drag(#[from] DragError),
+    #[error("no session is connected")]
+    NoSession,
 }
 
 /// UI-facing connection state. Same variants the platform UIs already render.
@@ -97,6 +103,13 @@ pub struct AgentStateView {
     pub device_serial: String,
     /// Last non-fatal message — transient errors, etc.
     pub last_message: Option<String>,
+    /// A drag was dropped on this machine and its files need somewhere to go.
+    ///
+    /// Core deliberately doesn't choose (a headless target has no dialog, and
+    /// the ask-once-then-remember policy differs per platform): the platform
+    /// layer watches this the same way it watches `Pairing`, and answers with
+    /// [`Agent::set_file_destination`] or [`Agent::reject_drag`].
+    pub pending_destination: Option<PendingDrop>,
 }
 
 impl Default for AgentStateView {
@@ -105,6 +118,7 @@ impl Default for AgentStateView {
             kind: AgentStateKind::Absent,
             device_serial: String::new(),
             last_message: None,
+            pending_destination: None,
         }
     }
 }
@@ -218,6 +232,20 @@ enum AgentCommand {
     },
     ForgetToken {
         respond: oneshot::Sender<Result<(), AgentError>>,
+    },
+    /// The platform answered a `pending_destination` prompt.
+    SetFileDestination {
+        drag_id: u32,
+        dir: PathBuf,
+        respond: oneshot::Sender<Result<(), AgentError>>,
+    },
+    /// The platform declined a drop.
+    RejectDrag {
+        drag_id: u32,
+    },
+    /// Abort one in-flight transfer (a user-visible cancel).
+    CancelStream {
+        stream_id: u32,
     },
     Shutdown,
 }
@@ -334,6 +362,40 @@ impl Agent {
     /// Idempotent.
     pub fn wake_state_waiters(&self) {
         self.inner.hub.close();
+    }
+
+    /// Answer a [`AgentStateView::pending_destination`] prompt: land the
+    /// dropped drag's files in `dir`.
+    ///
+    /// The platform layer owns the policy — prompt every time, or reuse a
+    /// remembered folder and answer immediately. `dir` must already exist.
+    pub fn set_file_destination(&self, drag_id: u32, dir: PathBuf) -> Result<(), AgentError> {
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .cmd_tx
+            .send(AgentCommand::SetFileDestination {
+                drag_id,
+                dir,
+                respond: tx,
+            })
+            .map_err(|_| AgentError::SupervisorGone)?;
+        rx.blocking_recv().map_err(|_| AgentError::SupervisorGone)?
+    }
+
+    /// Decline a dropped drag: nothing is transferred and the drop is forgotten.
+    pub fn reject_drag(&self, drag_id: u32) -> Result<(), AgentError> {
+        self.inner
+            .cmd_tx
+            .send(AgentCommand::RejectDrag { drag_id })
+            .map_err(|_| AgentError::SupervisorGone)
+    }
+
+    /// Abort one in-flight inbound transfer. Any partial file is removed.
+    pub fn cancel_stream(&self, stream_id: u32) -> Result<(), AgentError> {
+        self.inner
+            .cmd_tx
+            .send(AgentCommand::CancelStream { stream_id })
+            .map_err(|_| AgentError::SupervisorGone)
     }
 
     /// Persist a base32 pairing token. If a device has been discovered, the
@@ -663,6 +725,13 @@ fn handle_command_idle(
             };
             let _ = respond.send(res);
         }
+        // Drag commands only mean anything inside a session, which owns the
+        // drag driver and the streaming engine. Reaching here means the session
+        // ended between the prompt and the answer.
+        AgentCommand::SetFileDestination { respond, .. } => {
+            let _ = respond.send(Err(AgentError::NoSession));
+        }
+        AgentCommand::RejectDrag { .. } | AgentCommand::CancelStream { .. } => {}
         AgentCommand::Shutdown => {}
     }
 }
@@ -732,6 +801,9 @@ async fn run_session(
     // A fresh Hello later means the client reconnected — we reset again.
     let driver_bridge: Arc<dyn crate::clipboard::ClipboardSink> = bridge.clone();
     let mut driver = ClipDriver::new(driver_bridge);
+    // Drag shares the streaming engine and the file machinery with the
+    // clipboard; only the offer bookkeeping differs.
+    let mut drag = DragDriver::new();
     let (tick_tx, mut tick_rx) = mpsc::unbounded_channel::<()>();
     let watcher = match bridge.spawn_watcher(tick_tx) {
         Ok(h) => Some(h),
@@ -774,9 +846,31 @@ async fn run_session(
             // 1. Supervisor command — above the reader so a Shutdown is never
             //    starved by a sustained inbound flood.
             Some(cmd) = cmd_rx.recv() => {
-                match &cmd {
+                match cmd {
                     AgentCommand::Shutdown => break 'session SessionExit::Shutdown,
-                    _ => handle_command_idle(cmd, token_store, hub),
+                    AgentCommand::SetFileDestination { drag_id, dir, respond } => {
+                        let result = match drag.set_destination(drag_id, dir) {
+                            Ok(reqs) => {
+                                match start_pulls(reqs, &mut engine, &mut drag, &out_tx).await {
+                                    Ok(()) => Ok(()),
+                                    Err(()) => break 'session SessionExit::Reconnect,
+                                }
+                            }
+                            Err(e) => Err(AgentError::Drag(e)),
+                        };
+                        let _ = respond.send(result);
+                        publish_pending_drop(hub, &drag);
+                    }
+                    AgentCommand::RejectDrag { drag_id } => {
+                        for stream_id in drag.reject(drag_id) {
+                            engine.cancel_inbound(stream_id, &out_tx).await;
+                        }
+                        publish_pending_drop(hub, &drag);
+                    }
+                    AgentCommand::CancelStream { stream_id } => {
+                        engine.cancel_inbound(stream_id, &out_tx).await;
+                    }
+                    other => handle_command_idle(other, token_store, hub),
                 }
             }
 
@@ -789,7 +883,7 @@ async fn run_session(
                         // any completion queued from the previous generation so
                         // it can't clobber the OS clipboard after the reset.
                         let was_hello = matches!(env.message, Some(envelope::Message::Hello(_)));
-                        if handle_inbound(env, &mut engine, &mut driver, &out_tx)
+                        if handle_inbound(env, &mut engine, &mut driver, &mut drag, hub, &out_tx)
                             .await
                             .is_err()
                         {
@@ -814,17 +908,29 @@ async fn run_session(
             //    item once every flavor is in; on failure it drops that one
             //    flavor so the rest of the item can still apply.
             Some(done) = completed_rx.recv() => {
+                // Both features pull over the same engine, so a result is
+                // offered to each; only the one that opened it has a slot for
+                // that stream_id and the other ignores it.
                 match (done.success, done.bytes, done.path) {
-                    // A content form: bytes in hand.
+                    // A content form: bytes in hand. Clipboard-only — a drag
+                    // pulls files, never content forms.
                     (true, Some(bytes), _) => driver.on_stream_complete(done.stream_id, bytes),
                     // A file: already committed to disk by the streaming layer.
-                    (true, None, Some(path)) => driver.on_stream_file_complete(done.stream_id, path),
+                    (true, None, Some(path)) => {
+                        driver.on_stream_file_complete(done.stream_id, path.clone());
+                        drag.on_stream_file_complete(done.stream_id, path);
+                    }
                     (true, None, None) => {
                         warn!(stream_id = done.stream_id, "stream reported success with no payload");
                         driver.on_stream_failed(done.stream_id);
+                        drag.on_stream_failed(done.stream_id);
                     }
-                    (false, ..) => driver.on_stream_failed(done.stream_id),
+                    (false, ..) => {
+                        driver.on_stream_failed(done.stream_id);
+                        drag.on_stream_failed(done.stream_id);
+                    }
                 }
+                publish_pending_drop(hub, &drag);
             }
 
             // 4. Local clipboard change → ClipboardOffer.
@@ -929,6 +1035,8 @@ async fn handle_inbound(
     env: Envelope,
     engine: &mut StreamEngine,
     driver: &mut ClipDriver,
+    drag: &mut DragDriver,
+    hub: &Arc<StateHub>,
     out_tx: &mpsc::Sender<Envelope>,
 ) -> Result<(), ()> {
     let Some(msg) = env.message else {
@@ -939,13 +1047,18 @@ async fn handle_inbound(
         envelope::Message::Hello(hello) => {
             engine.reset();
             driver.reset();
+            drag.reset();
             let caps = transport::parse_peer_hello(hello);
             let supports_clipboard = caps.supports_feature(Feature::ClipboardV1);
-            driver.set_peer(caps);
+            driver.set_peer(caps.clone());
+            drag.set_peer(caps);
             info!(
                 supports_clipboard,
+                supports_drag = drag.peer_supports_drag(),
                 "peer Hello received; per-connection state reset"
             );
+            // A fresh peer can't have a drop pending on the old one.
+            publish_pending_drop(hub, drag);
             out_tx
                 .send(transport::build_hello())
                 .await
@@ -956,28 +1069,30 @@ async fn handle_inbound(
             // as pull requests. Open an inbound stream for each and ask the
             // peer to send it.
             for req in driver.handle_offer(offer).await {
-                // A file goes to disk under the directory the planner picked; a
-                // content form is collected in memory.
-                let sink = match &req.dest_dir {
-                    Some(dir) => Sink::File { dir: dir.clone() },
-                    None => Sink::Mem,
-                };
                 let stream_id =
-                    engine.open_inbound(req.compression, req.size, req.meta.clone(), sink);
+                    engine.open_inbound(req.compression, req.size, req.meta.clone(), req.sink());
                 out_tx
                     .send(driver.stream_open_for(&req, stream_id))
                     .await
                     .map_err(|_| ())?;
             }
         }
-        envelope::Message::StreamOpen(open) => match driver.handle_stream_open(open) {
-            StreamOpenOutcome::Spawn {
-                stream_id,
-                source,
-                compression,
-            } => engine.start_outbound(stream_id, source, compression),
-            StreamOpenOutcome::Reply(env) => out_tx.send(env).await.map_err(|_| ())?,
-        },
+        envelope::Message::StreamOpen(open) => {
+            // `source` says which feature's offer is being pulled from.
+            if matches!(open.source, Some(stream_open::Source::DragItem(_))) {
+                let reply = drag.handle_stream_open(open);
+                out_tx.send(reply).await.map_err(|_| ())?;
+            } else {
+                match driver.handle_stream_open(open) {
+                    StreamOpenOutcome::Spawn {
+                        stream_id,
+                        source,
+                        compression,
+                    } => engine.start_outbound(stream_id, source, compression),
+                    StreamOpenOutcome::Reply(env) => out_tx.send(env).await.map_err(|_| ())?,
+                }
+            }
+        }
         envelope::Message::StreamData(data) => engine.on_data(data.stream_id, data.data).await,
         envelope::Message::StreamClose(close) => {
             let status = stream_close::Status::try_from(close.status)
@@ -989,11 +1104,52 @@ async fn handle_inbound(
                 out_tx.send(env).await.map_err(|_| ())?;
             }
         }
-        envelope::Message::DragOffer(_) | envelope::Message::DragEnd(_) => {
-            warn!("received a drag message but FEATURE_DRAG_V1 is not implemented yet; ignoring");
+        envelope::Message::DragOffer(offer) => {
+            // Lazy by design: a drag crossing the screen moves no bytes. The
+            // pulls start only once DragEnd says it was actually dropped.
+            drag.handle_offer(offer);
+        }
+        envelope::Message::DragEnd(end) => {
+            match drag.handle_end(end) {
+                DragEndOutcome::Nothing => {}
+                // The platform layer decides where the files go; the drop waits
+                // in `pending_destination` until it answers.
+                DragEndOutcome::NeedDestination(_) => {}
+                DragEndOutcome::Cancel(ids) => {
+                    for stream_id in ids {
+                        engine.cancel_inbound(stream_id, out_tx).await;
+                    }
+                }
+            }
+            publish_pending_drop(hub, drag);
         }
     }
     Ok(())
+}
+
+/// Open an inbound stream per pulled representation and ask the peer to send
+/// it. Registering the stream with the driver first means a result that arrives
+/// immediately still finds its slot.
+async fn start_pulls(
+    reqs: Vec<PullReq>,
+    engine: &mut StreamEngine,
+    drag: &mut DragDriver,
+    out_tx: &mpsc::Sender<Envelope>,
+) -> Result<(), ()> {
+    for req in reqs {
+        let stream_id =
+            engine.open_inbound(req.compression, req.size, req.meta.clone(), req.sink());
+        let open = drag.stream_open_for(&req, stream_id);
+        out_tx.send(open).await.map_err(|_| ())?;
+    }
+    Ok(())
+}
+
+/// Mirror the drag driver's "waiting for a destination" state into the hub, so
+/// the platform UI sees the prompt appear and disappear.
+fn publish_pending_drop(hub: &Arc<StateHub>, drag: &DragDriver) {
+    let pending = drag.pending_drop();
+    hub.update(|v| v.pending_destination = pending);
 }
 
 async fn drain_until_close(conn: &mut Connection) -> SessionExit {

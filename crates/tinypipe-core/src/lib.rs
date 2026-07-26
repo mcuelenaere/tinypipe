@@ -1,9 +1,12 @@
 //! tinypipe-core: the agent runtime.
 //!
-//! Owns the host-side I/O for the KVM clipboard channel: discovery on
-//! IPv6 link-local, the TLS-WebSocket transport, the `Envelope` state
-//! machine, the clipboard bridge + offer/request driver, the OS keychain
-//! token store, and the autostart plumbing.
+//! Owns the host-side I/O for the KVM transfer channel: discovery on IPv6
+//! link-local ([`discovery`]), the TLS-WebSocket transport ([`transport`]), the
+//! shared forward-only streaming engine ([`stream`]) and the file plumbing it
+//! lands bytes through ([`files`]), the two features that ride it — clipboard
+//! sync ([`clip`] + [`clipboard`]) and drag-and-drop ([`drag`]) — plus the OS
+//! keychain token store ([`secrets`]) and the autostart plumbing
+//! ([`autostart`]). [`agent`] ties them together into one supervised session.
 //!
 //! The crate is `unsafe`-free.
 
@@ -15,6 +18,7 @@ pub mod autostart;
 pub mod clip;
 pub mod clipboard;
 pub mod discovery;
+pub mod drag;
 pub mod files;
 pub mod secrets;
 pub mod stream;
@@ -27,6 +31,9 @@ pub use clipboard::{
     MIME_TEXT_HTML, MIME_TEXT_PLAIN, MIME_URI_LIST,
 };
 pub use discovery::{is_usb_link_local, Candidate};
+pub use drag::{DragDriver, DragError, PendingDrop};
 pub use files::{sanitize_file_name, FileError};
 pub use secrets::{KeyringStore, TokenStore, TokenStoreError};
-pub use stream::{Completed, ItemMeta, Sink, Source, StreamEngine, StreamError};
+pub use stream::{
+    Completed, ItemMeta, PullReq, PullSource, Sink, Source, StreamEngine, StreamError,
+};

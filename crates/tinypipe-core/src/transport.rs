@@ -435,7 +435,7 @@ pub fn build_hello() -> Envelope {
             Compression::Zstd as i32,
             Compression::Brotli as i32,
         ],
-        supported_features: vec![Feature::ClipboardV1 as i32],
+        supported_features: vec![Feature::ClipboardV1 as i32, Feature::DragV1 as i32],
     }))
 }
 
@@ -499,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn build_hello_advertises_clipboard_and_codecs() {
+    fn build_hello_advertises_features_and_codecs() {
         let env = build_hello();
         assert_eq!(env.version, 1);
         match env.message.as_ref().unwrap() {
@@ -508,6 +508,8 @@ mod tests {
                 assert!(h
                     .supported_features
                     .contains(&(Feature::ClipboardV1 as i32)));
+                // Files can arrive by drag as well as by clipboard.
+                assert!(h.supported_features.contains(&(Feature::DragV1 as i32)));
                 // NONE compression is mandatory; we also advertise the rest.
                 assert!(h
                     .supported_compressions

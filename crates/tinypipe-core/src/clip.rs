@@ -37,7 +37,8 @@ use crate::clipboard::{
 };
 use crate::files;
 use crate::stream::{
-    compress_oneshot, decompress_oneshot, ItemMeta, Source, MAX_INBOUND_MEM_BYTES,
+    compress_oneshot, decompress_oneshot, ItemMeta, PullReq, PullSource, Source,
+    MAX_INBOUND_MEM_BYTES,
 };
 use crate::transport::PeerCapabilities;
 
@@ -79,25 +80,6 @@ enum OutPayload {
 struct OutboundOffer {
     clipboard_id: u32,
     reps: Vec<OutRep>,
-}
-
-/// A non-inlined representation the peer offered that we want to pull. The
-/// session loop turns each into a `StreamEngine::open_inbound` + `StreamOpen`.
-pub struct InboundReq {
-    pub clipboard_id: u32,
-    /// Wire index — the peer's handle for this rep, echoed back in `StreamOpen`.
-    pub index: u32,
-    /// Our local collection position in `InboundItem::slots`. Routing keys on
-    /// this, not the peer-supplied `index`, so a malformed offer that reuses an
-    /// index can't strand a slot.
-    pub slot: usize,
-    pub compression: Compression,
-    pub size: u64,
-    pub meta: ItemMeta,
-    /// `Some` ⇒ this is a file and its bytes go to disk under this directory
-    /// (the session builds a `Sink::File`); `None` ⇒ a content form collected in
-    /// memory.
-    pub dest_dir: Option<PathBuf>,
 }
 
 /// What to do with a peer's `StreamOpen`.
@@ -425,7 +407,7 @@ impl ClipDriver {
     /// Only flavors `apply_all` can actually write are collected; a flavor with
     /// an unknown/unset compression is also skipped. Either way we never strand
     /// the item on — or waste a pull stream for — a rep we couldn't apply.
-    pub async fn handle_offer(&mut self, offer: ClipboardOffer) -> Vec<InboundReq> {
+    pub async fn handle_offer(&mut self, offer: ClipboardOffer) -> Vec<PullReq> {
         if offer.clipboard_id <= self.last_inbound_clipboard_id {
             trace!(
                 clipboard_id = offer.clipboard_id,
@@ -536,9 +518,11 @@ impl ClipDriver {
                         mime: rep.mime.clone(),
                         state: SlotState::Pending,
                     });
-                    reqs.push(InboundReq {
-                        clipboard_id: offer.clipboard_id,
-                        index: rep.index,
+                    reqs.push(PullReq {
+                        source: PullSource::Clipboard {
+                            clipboard_id: offer.clipboard_id,
+                            index: rep.index,
+                        },
                         slot,
                         compression,
                         size: rep.size,
@@ -570,23 +554,19 @@ impl ClipDriver {
     /// Build the `StreamOpen` envelope for a pull request (using the engine's
     /// allocated `stream_id`) and remember which pending slot that stream
     /// resolves, so its completion routes back to the right flavor.
-    pub fn stream_open_for(&mut self, req: &InboundReq, stream_id: u32) -> Envelope {
-        if self
-            .pending_inbound
-            .as_ref()
-            .is_some_and(|item| item.clipboard_id == req.clipboard_id)
-        {
+    pub fn stream_open_for(&mut self, req: &PullReq, stream_id: u32) -> Envelope {
+        let same_item = matches!(
+            req.source,
+            PullSource::Clipboard { clipboard_id, .. }
+                if self
+                    .pending_inbound
+                    .as_ref()
+                    .is_some_and(|item| item.clipboard_id == clipboard_id)
+        );
+        if same_item {
             self.inbound_streams.insert(stream_id, req.slot);
         }
-        codec::envelope_with(envelope::Message::StreamOpen(StreamOpen {
-            stream_id,
-            source: Some(stream_open::Source::ClipboardItem(
-                stream_open::ClipboardItem {
-                    clipboard_id: req.clipboard_id,
-                    index: req.index,
-                },
-            )),
-        }))
+        req.source.stream_open(stream_id)
     }
 
     /// The peer wants to pull one of our announced representations. Matches the
@@ -1059,7 +1039,7 @@ mod tests {
             ))
             .await;
         assert_eq!(reqs.len(), 1, "the streamed flavor is a pull request");
-        assert_eq!(reqs[0].index, 1);
+        assert_eq!(reqs[0].source.index(), 1);
         assert!(
             sink.writes().is_empty(),
             "no write while a flavor is pending"
