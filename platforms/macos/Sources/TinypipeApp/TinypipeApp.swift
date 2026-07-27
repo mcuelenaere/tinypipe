@@ -16,6 +16,18 @@ struct TinypipeApp: App {
     /// for the rest of the SwiftUI tree.
     @State private var agent = AgentObservable()
 
+    init() {
+        // Core surfaces a dropped drag and waits for somewhere to put it. Wire
+        // that to the folder picker here, in the app layer — the agent stays
+        // free of UI, and the remembered-folder path answers without prompting
+        // (see AgentObservable.handlePendingDrop).
+        let agent = self._agent.wrappedValue
+        agent.pendingDropHandler = { [weak agent] drop in
+            guard let agent else { return }
+            DropDestinationPrompt.present(for: drop, agent: agent)
+        }
+    }
+
     var body: some Scene {
         MenuBarExtra("tinypipe", systemImage: agent.menuBarSystemImage) {
             MenuBarContent(agent: agent)
@@ -58,6 +70,16 @@ struct MenuBarContent: View {
             Label("Device: \(agent.deviceSerial)", systemImage: "cable.connector")
         }
 
+        // Sampled as the menu is built, not observed: progress advances once
+        // per frame and has no business waking the UI that often.
+        let transfers = agent.currentTransfers()
+        if !transfers.isEmpty {
+            Divider()
+            ForEach(transfers) { t in
+                Label(transferLabel(t), systemImage: t.inbound ? "arrow.down.circle" : "arrow.up.circle")
+            }
+        }
+
         Divider()
 
         if agent.stateKind == .pairing {
@@ -80,6 +102,12 @@ struct MenuBarContent: View {
             Label("Quit", systemImage: "power")
         }
         .keyboardShortcut("q")
+    }
+
+    /// "photo.png — 42%", or just the name when the size is unknown.
+    private func transferLabel(_ t: TransferProgress) -> String {
+        guard let fraction = t.fraction else { return t.label }
+        return "\(t.label) — \(Int(fraction * 100))%"
     }
 
     private func openPair() {

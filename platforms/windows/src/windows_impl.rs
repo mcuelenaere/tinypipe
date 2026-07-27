@@ -4,7 +4,8 @@
 //! state machine + keychain + autostart); this file just paints the tray
 //! and wires menu clicks to Agent methods or sub-windows.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use native_windows_gui as nwg;
 use nwg::NativeUi;
 use tracing::{info, warn};
 
-use tinypipe_core::{Agent, AgentStateKind, AgentStateView, KeyringStore};
+use tinypipe_core::{Agent, AgentStateKind, AgentStateView, KeyringStore, PendingDrop};
 
 use crate::discovery;
 
@@ -102,6 +103,11 @@ pub struct TinypipeApp {
 
     // ----- non-control state -----
     agent: RefCell<Option<Rc<Agent>>>,
+
+    /// Guards the folder prompt. The modal dialog pumps Win32 messages, so the
+    /// 500 ms poll keeps firing while it's open — without this, the same drop
+    /// would stack up a second dialog behind the first.
+    prompting_destination: Cell<bool>,
 }
 
 impl TinypipeApp {
@@ -122,6 +128,61 @@ impl TinypipeApp {
             .set_enabled(state.kind == AgentStateKind::Pairing);
         self.forget_item
             .set_enabled(state.kind == AgentStateKind::Authenticated);
+
+        // A dropped drag is waiting to be told where its files go. Core never
+        // picks for us and never prompts (see tinypipe_core::drag), so ask.
+        if let Some(drop) = state.pending_destination.as_ref() {
+            self.ask_drop_destination(drop, agent);
+        }
+    }
+
+    /// Ask for a folder for `drop`, then answer the agent. A plain dialog every
+    /// time — no remembered folder, which matches how Explorer's own "save
+    /// where?" flows behave.
+    fn ask_drop_destination(&self, drop: &PendingDrop, agent: &Agent) {
+        if self.prompting_destination.replace(true) {
+            return; // a dialog is already up for this drop
+        }
+        let outcome = self.run_folder_dialog(drop);
+        let result = match outcome {
+            Some(dir) => agent.set_file_destination(drop.drag_id, dir),
+            // Cancelling is a real answer: it releases the drop instead of
+            // leaving the sender waiting on a destination that never arrives.
+            None => agent.reject_drag(drop.drag_id),
+        };
+        if let Err(e) = result {
+            warn!(error = %e, "answering the dropped-files prompt failed");
+        }
+        self.prompting_destination.set(false);
+    }
+
+    /// `Some(dir)` when the user picked one, `None` if they cancelled or the
+    /// dialog couldn't be shown.
+    fn run_folder_dialog(&self, drop: &PendingDrop) -> Option<PathBuf> {
+        let mut dialog = nwg::FileDialog::default();
+        let title = format!(
+            "Save {} dropped file(s) — {} bytes",
+            drop.file_names.len(),
+            drop.total_bytes
+        );
+        if let Err(e) = nwg::FileDialog::builder()
+            .title(title)
+            .action(nwg::FileDialogAction::OpenDirectory)
+            .build(&mut dialog)
+        {
+            warn!(error = ?e, "could not build the folder dialog");
+            return None;
+        }
+        if !dialog.run(Some(&self.window)) {
+            return None;
+        }
+        match dialog.get_selected_item() {
+            Ok(item) => Some(PathBuf::from(item)),
+            Err(e) => {
+                warn!(error = ?e, "no folder came back from the dialog");
+                None
+            }
+        }
     }
 
     fn open_pair(&self) {

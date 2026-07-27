@@ -32,7 +32,11 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 # Linux hosts. Gated to keep the workspace clean on macOS / Windows.
 [target.'cfg(target_os = "linux")'.dependencies]
 # gtk4-rs 0.11 tracks gtk-rs-core 0.22; bump both in lockstep when upgrading.
-gtk4 = "0.11"
+# `v4_10` gates the GTK 4.10+ API — we need `gtk4::FileDialog` for the
+# dropped-files folder prompt. It matches the `libgtk-4 >= 4.10` this app
+# already documents as its requirement (see README), and it's the non-
+# deprecated replacement for FileChooserNative, which 4.10 deprecated.
+gtk4 = { version = "0.11", features = ["v4_10"] }
 glib = "0.22"
 # Pure-Rust StatusNotifierItem tray over zbus. Replaces tray-icon, whose
 # Linux backend (libappindicator + muda) dragged in the EOL GTK3 bindings

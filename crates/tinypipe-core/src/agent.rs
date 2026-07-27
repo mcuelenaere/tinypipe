@@ -58,6 +58,7 @@ use crate::clip::{ClipDriver, StreamOpenOutcome};
 use crate::clipboard::ClipboardBridge;
 use crate::discovery::Candidate;
 use crate::drag::{DragDriver, DragEndOutcome, DragError, PendingDrop};
+use crate::progress::{StreamProgress, Transfers};
 use crate::secrets::{
     KeyringStore, TokenStore, TokenStoreError, DEFAULT_SERVICE, PENDING_SERIAL_PLACEHOLDER,
 };
@@ -255,6 +256,9 @@ struct AgentInner {
     /// supervisor mutation bumps a version; consumers can `wait_for_state`
     /// instead of polling.
     hub: Arc<StateHub>,
+    /// Live transfer progress. Separate from the hub on purpose — see
+    /// [`crate::progress`].
+    transfers: Arc<Transfers>,
     cmd_tx: mpsc::UnboundedSender<AgentCommand>,
     shutdown_flag: Arc<AtomicBool>,
     _runtime: Runtime,
@@ -292,6 +296,7 @@ impl Agent {
 
         let token_store: Arc<dyn TokenStore + Send + Sync> = Arc::from(token_store);
         let hub = StateHub::new();
+        let transfers = Arc::new(Transfers::new());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<AgentCommand>();
         let shutdown_flag = Arc::new(AtomicBool::new(false));
 
@@ -302,6 +307,7 @@ impl Agent {
             .expect("build tokio runtime");
 
         let hub_for_supervisor = Arc::clone(&hub);
+        let transfers_for_supervisor = Arc::clone(&transfers);
         let token_for_supervisor = Arc::clone(&token_store);
         let shutdown_for_supervisor = Arc::clone(&shutdown_flag);
         runtime.spawn(async move {
@@ -316,6 +322,7 @@ impl Agent {
             });
             supervisor_loop(
                 hub_for_supervisor,
+                transfers_for_supervisor,
                 token_for_supervisor,
                 beacon_rx,
                 cmd_rx,
@@ -326,6 +333,7 @@ impl Agent {
 
         let inner = Arc::new(AgentInner {
             hub,
+            transfers,
             cmd_tx,
             shutdown_flag,
             _runtime: runtime,
@@ -338,6 +346,16 @@ impl Agent {
     /// Read the current state — cheap, lock-and-copy.
     pub fn state(&self) -> AgentStateView {
         self.inner.hub.view()
+    }
+
+    /// Snapshot every transfer currently in flight, ordered by id.
+    ///
+    /// Poll this on the UI's own cadence — it is deliberately not part of
+    /// [`Agent::state`], because progress changes once per frame and would
+    /// otherwise wake every [`Agent::wait_for_state`] observer thousands of
+    /// times per file. An empty result means nothing is moving.
+    pub fn transfers(&self) -> Vec<StreamProgress> {
+        self.inner.transfers.snapshot()
     }
 
     /// Current state version. Bumped by every state change. Pass it back to
@@ -491,6 +509,7 @@ fn init_default_tracing() {
 /// blocks on the beacon channel for fresh device announcements.
 async fn supervisor_loop(
     hub: Arc<StateHub>,
+    transfers: Arc<Transfers>,
     token_store: Arc<dyn TokenStore + Send + Sync>,
     mut beacon_rx: mpsc::Receiver<Candidate>,
     mut cmd_rx: mpsc::UnboundedReceiver<AgentCommand>,
@@ -609,7 +628,7 @@ async fn supervisor_loop(
 
         // 4. Hand off to the session task. It returns when the connection
         //    closes; we loop back to discover/connect.
-        match run_session(conn, &mut cmd_rx, &token_store, &hub).await {
+        match run_session(conn, &mut cmd_rx, &token_store, &hub, &transfers).await {
             SessionExit::Shutdown => return,
             SessionExit::Reconnect => {
                 hub.update(|s| {
@@ -783,6 +802,7 @@ async fn run_session(
     cmd_rx: &mut mpsc::UnboundedReceiver<AgentCommand>,
     token_store: &Arc<dyn TokenStore + Send + Sync>,
     hub: &Arc<StateHub>,
+    transfers: &Arc<Transfers>,
 ) -> SessionExit {
     // Build the OS clipboard bridge for this session.
     let bridge = match ClipboardBridge::new() {
@@ -818,7 +838,7 @@ async fn run_session(
     let (sink, mut reader) = conn.split();
     let (out_tx, out_rx) = mpsc::channel::<Envelope>(OUT_QUEUE);
     let (completed_tx, mut completed_rx) = mpsc::channel::<Completed>(COMPLETED_QUEUE);
-    let mut engine = StreamEngine::new(out_tx.clone(), completed_tx);
+    let mut engine = StreamEngine::new(out_tx.clone(), completed_tx, transfers.clone());
     let mut writer_handle = tokio::spawn(writer_task(sink, out_rx));
     let mut writer_dead = false;
 
@@ -1088,7 +1108,8 @@ async fn handle_inbound(
                         stream_id,
                         source,
                         compression,
-                    } => engine.start_outbound(stream_id, source, compression),
+                        label,
+                    } => engine.start_outbound(stream_id, source, compression, label),
                     StreamOpenOutcome::Reply(env) => out_tx.send(env).await.map_err(|_| ())?,
                 }
             }

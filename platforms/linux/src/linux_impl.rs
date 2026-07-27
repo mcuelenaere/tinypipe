@@ -20,19 +20,23 @@
 //!     `state()` from a 500 ms GLib timer and push changes to the tray via
 //!     `ksni::blocking::Handle::update` (tooltip + menu enabled flags).
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use glib::ControlFlow;
 use gtk4::prelude::*;
+// Explicit: `gio::File::path` comes from this trait, and gtk4's prelude doesn't
+// reliably chain gio's — naming it keeps the folder callback compiling.
+use gtk4::gio::prelude::FileExt;
 use gtk4::Application;
 use ksni::blocking::TrayMethods;
 use ksni::menu::StandardItem;
 use ksni::{Icon, MenuItem, ToolTip};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
-use tinypipe_core::{Agent, AgentStateKind, KeyringStore};
+use tinypipe_core::{Agent, AgentStateKind, KeyringStore, PendingDrop};
 
 use crate::discovery;
 
@@ -215,8 +219,17 @@ fn setup(app: &Application) -> Result<()> {
     // push over to the ksni thread when the state actually changed; every
     // Handle::update re-renders the menu and re-emits DBus signals.
     let mut last_pushed: Option<AgentStateKind> = None;
+    let prompting_destination = Rc::new(Cell::new(false));
     glib::timeout_add_local(Duration::from_millis(500), move || {
         let view = agent.state();
+
+        // A dropped drag is waiting to be told where its files go. Checked
+        // before the tray early-return below, because a drop arrives without
+        // the connection state changing — the agent stays Authenticated.
+        if let Some(drop) = view.pending_destination.clone() {
+            ask_drop_destination(&agent, &prompting_destination, drop);
+        }
+
         if last_pushed.as_ref() == Some(&view.kind) {
             return ControlFlow::Continue;
         }
@@ -230,6 +243,71 @@ fn setup(app: &Application) -> Result<()> {
     });
 
     Ok(())
+}
+
+/// Ask for a folder for `drop`, then answer the agent.
+///
+/// A dialog every time — no remembered folder, which is the simple, predictable
+/// behaviour for a first cut (macOS layers ask-once-then-remember on top).
+/// Cancelling declines the drop rather than leaving the sender waiting.
+///
+/// GTK's folder chooser is asynchronous, so this returns immediately and the
+/// answer goes back from the callback; `prompting` keeps the 500 ms poll from
+/// opening a second dialog for the same drop in the meantime.
+fn ask_drop_destination(agent: &Rc<Agent>, prompting: &Rc<Cell<bool>>, drop: PendingDrop) {
+    if prompting.replace(true) {
+        return;
+    }
+    let dialog = gtk4::FileDialog::builder()
+        .title(format!(
+            "Save {} dropped file(s) — {}",
+            drop.file_names.len(),
+            human_bytes(drop.total_bytes)
+        ))
+        .accept_label("Save")
+        .build();
+
+    let agent = Rc::clone(agent);
+    let prompting = Rc::clone(prompting);
+    // No parent: this is a tray-only app with no persistent window.
+    dialog.select_folder(
+        None::<&gtk4::Window>,
+        gtk4::gio::Cancellable::NONE,
+        move |result| {
+            let chosen = match result {
+                Ok(file) => file.path(),
+                // Dismissed, or the portal failed — either way, no folder.
+                Err(e) => {
+                    debug!(error = %e, "folder chooser returned no folder");
+                    None
+                }
+            };
+            let outcome = match chosen {
+                Some(dir) => agent.set_file_destination(drop.drag_id, dir),
+                None => agent.reject_drag(drop.drag_id),
+            };
+            if let Err(e) = outcome {
+                warn!(error = %e, "answering the dropped-files prompt failed");
+            }
+            prompting.set(false);
+        },
+    );
+}
+
+/// Rough human-readable size for the folder prompt's title.
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} {}", UNITS[0])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 fn status_label(kind: &AgentStateKind) -> &'static str {

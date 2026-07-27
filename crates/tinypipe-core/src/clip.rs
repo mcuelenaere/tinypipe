@@ -58,6 +58,9 @@ const ORPHAN_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(3600)
 /// pulled once, so a peer can't re-open streams for it indefinitely.
 struct OutRep {
     index: u32,
+    /// What to call this in a progress display: the file name, or the MIME of a
+    /// content form.
+    label: String,
     payload: Option<OutPayload>,
 }
 
@@ -89,6 +92,8 @@ pub enum StreamOpenOutcome {
         stream_id: u32,
         source: Source,
         compression: Compression,
+        /// Human-readable name for the progress display.
+        label: String,
     },
     /// Can't serve it — send this `StreamClose` back instead.
     Reply(Envelope),
@@ -279,6 +284,7 @@ impl ClipDriver {
                     } else {
                         out.push(OutRep {
                             index,
+                            label: rep.mime.clone(),
                             payload: Some(OutPayload::Encoded(encoded)),
                         });
                         None
@@ -295,9 +301,11 @@ impl ClipDriver {
                 }
                 LocalFlavor::File(path) => match self.announce_file(&path, index).await {
                     Some((rep, payload)) => {
+                        let label = rep.file_name.clone().unwrap_or_else(|| rep.mime.clone());
                         wire.push(rep);
                         out.push(OutRep {
                             index,
+                            label,
                             payload: Some(payload),
                         });
                         index += 1;
@@ -586,6 +594,7 @@ impl ClipDriver {
         let Some(rep) = local.reps.iter_mut().find(|r| r.index == item.index) else {
             return StreamOpenOutcome::Reply(stream_unavailable(stream_id));
         };
+        let label = rep.label.clone();
         match rep.payload.take() {
             // Already compressed; stream as-is (engine compression NONE) — the
             // receiver decodes with the algorithm the offer declared.
@@ -593,12 +602,14 @@ impl ClipDriver {
                 stream_id,
                 source: Source::Mem(bytes),
                 compression: Compression::None,
+                label,
             },
             // Read from disk and compress as it goes.
             Some(OutPayload::File { path, compression }) => StreamOpenOutcome::Spawn {
                 stream_id,
                 source: Source::File(path),
                 compression,
+                label,
             },
             None => StreamOpenOutcome::Reply(stream_unavailable(stream_id)), // already served
         }
@@ -1314,7 +1325,9 @@ mod tests {
                 stream_id,
                 source: Source::File(p),
                 compression,
+                label,
             } => {
+                assert_eq!(label, "notes.txt", "progress is labelled by file name");
                 assert_eq!(stream_id, 5);
                 assert_eq!(p, path);
                 assert_eq!(compression as i32, rep.compression);

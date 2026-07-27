@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::io::{self, Cursor};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -44,6 +45,7 @@ use tinypipe_protocol::v1::{
 };
 
 use crate::files;
+use crate::progress::{Direction, Transfers};
 
 /// Target bytes of compressed payload per `StreamData` frame. The encoded
 /// envelope adds ~20 bytes of protobuf framing, leaving a comfortable margin
@@ -226,14 +228,50 @@ impl AsyncWrite for MemSink {
     }
 }
 
-/// Open the outbound byte source. Opening a file can fail (it may have been
-/// moved or deleted between the offer and the pull), so this is fallible and
-/// the caller maps the error onto a `StreamClose` status.
-async fn source_reader(source: Source) -> io::Result<BoxRead> {
+/// Open the outbound byte source, reporting its uncompressed length for
+/// progress. Opening a file can fail (it may have been moved or deleted between
+/// the offer and the pull), so this is fallible and the caller maps the error
+/// onto a `StreamClose` status.
+///
+/// The length comes from the already-open handle, so it describes the file we
+/// will actually read.
+async fn source_reader(source: Source) -> io::Result<(BoxRead, u64)> {
     Ok(match source {
-        Source::Mem(bytes) => Box::new(Cursor::new(bytes)),
-        Source::File(path) => Box::new(tokio::fs::File::open(&path).await?),
+        Source::Mem(bytes) => {
+            let total = bytes.len() as u64;
+            (Box::new(Cursor::new(bytes)), total)
+        }
+        Source::File(path) => {
+            let file = tokio::fs::File::open(&path).await?;
+            let total = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+            (Box::new(file), total)
+        }
     })
+}
+
+/// Wraps a source to count the bytes read out of it. Sits *below* the encoder,
+/// so the count is uncompressed — which is what a progress bar should show,
+/// rather than however well the codec happened to do.
+struct CountingReader {
+    inner: BoxRead,
+    read: Arc<AtomicU64>,
+}
+
+impl AsyncRead for CountingReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let me = self.get_mut();
+        let before = buf.filled().len();
+        let r = Pin::new(&mut me.inner).poll_read(cx, buf);
+        if matches!(r, Poll::Ready(Ok(()))) {
+            let grew = buf.filled().len().saturating_sub(before);
+            me.read.fetch_add(grew as u64, Ordering::Relaxed);
+        }
+        r
+    }
 }
 
 /// Build the read side: source bytes → compressed bytes.
@@ -307,6 +345,8 @@ pub struct StreamEngine {
     outbound: HashMap<u32, JoinHandle<()>>,
     /// Streams we opened that the peer sends (our id → frame channel + task).
     inbound: HashMap<u32, InboundHandle>,
+    /// Live byte counts, sampled by the UI. Shared with every stream task.
+    transfers: Arc<Transfers>,
 }
 
 struct InboundHandle {
@@ -315,13 +355,18 @@ struct InboundHandle {
 }
 
 impl StreamEngine {
-    pub fn new(out_tx: mpsc::Sender<Envelope>, completed_tx: mpsc::Sender<Completed>) -> Self {
+    pub fn new(
+        out_tx: mpsc::Sender<Envelope>,
+        completed_tx: mpsc::Sender<Completed>,
+        transfers: Arc<Transfers>,
+    ) -> Self {
         Self {
             out_tx,
             completed_tx,
             next_inbound_id: 0,
             outbound: HashMap::new(),
             inbound: HashMap::new(),
+            transfers,
         }
     }
 
@@ -333,6 +378,8 @@ impl StreamEngine {
         for (_, h) in self.inbound.drain() {
             h.task.abort();
         }
+        // Every task is gone, so none of them will report its own completion.
+        self.transfers.clear();
     }
 
     // ─── Sender side ────────────────────────────────────────────────────────
@@ -344,7 +391,13 @@ impl StreamEngine {
     /// streams over a long session. A `stream_id` that's still in flight is NOT
     /// overwritten — that would detach (not abort) the old task and interleave
     /// two byte streams under one id; a duplicate `StreamOpen` is ignored.
-    pub fn start_outbound(&mut self, stream_id: u32, source: Source, compression: Compression) {
+    pub fn start_outbound(
+        &mut self,
+        stream_id: u32,
+        source: Source,
+        compression: Compression,
+        label: String,
+    ) {
         self.outbound.retain(|_, t| !t.is_finished());
         if self.outbound.contains_key(&stream_id) {
             warn!(
@@ -354,7 +407,14 @@ impl StreamEngine {
             return;
         }
         let out_tx = self.out_tx.clone();
-        let task = tokio::spawn(run_outbound(stream_id, source, compression, out_tx));
+        let task = tokio::spawn(run_outbound(
+            stream_id,
+            source,
+            compression,
+            label,
+            out_tx,
+            self.transfers.clone(),
+        ));
         self.outbound.insert(stream_id, task);
     }
 
@@ -362,6 +422,7 @@ impl StreamEngine {
     pub fn cancel_outbound(&mut self, stream_id: u32) -> Option<Envelope> {
         if let Some(t) = self.outbound.remove(&stream_id) {
             t.abort();
+            self.transfers.finish(stream_id);
             debug!(stream_id, "outbound stream cancelled by peer");
             Some(close(
                 stream_id,
@@ -395,6 +456,7 @@ impl StreamEngine {
             rx,
             self.completed_tx.clone(),
             self.out_tx.clone(),
+            self.transfers.clone(),
         ));
         self.inbound.insert(stream_id, InboundHandle { tx, task });
         stream_id
@@ -427,6 +489,7 @@ impl StreamEngine {
     pub async fn cancel_inbound(&mut self, stream_id: u32, out_tx: &mpsc::Sender<Envelope>) {
         if let Some(h) = self.inbound.remove(&stream_id) {
             h.task.abort();
+            self.transfers.finish(stream_id);
             debug!(stream_id, "inbound stream cancelled locally");
             let _ = out_tx.send(stream_cancel(stream_id)).await;
         }
@@ -437,9 +500,11 @@ async fn run_outbound(
     stream_id: u32,
     source: Source,
     compression: Compression,
+    label: String,
     out_tx: mpsc::Sender<Envelope>,
+    transfers: Arc<Transfers>,
 ) {
-    let reader = match source_reader(source).await {
+    let (reader, total) = match source_reader(source).await {
         Ok(r) => r,
         Err(e) => {
             // A vanished backing file gets its own status so the peer can tell
@@ -454,7 +519,14 @@ async fn run_outbound(
             return;
         }
     };
-    let mut reader = match encode_reader(compression, reader) {
+    // Count below the encoder so progress tracks the payload, not its
+    // compressed size.
+    let sent = Arc::new(AtomicU64::new(0));
+    let counted: BoxRead = Box::new(CountingReader {
+        inner: reader,
+        read: sent.clone(),
+    });
+    let mut reader = match encode_reader(compression, counted) {
         Ok(r) => r,
         Err(e) => {
             warn!(stream_id, error = %e, "outbound encoder build failed");
@@ -464,6 +536,8 @@ async fn run_outbound(
             return;
         }
     };
+
+    transfers.begin(stream_id, Direction::Outbound, label, total);
     let mut buf = vec![0u8; CHUNK_BYTES];
     loop {
         match reader.read(&mut buf).await {
@@ -471,6 +545,7 @@ async fn run_outbound(
                 let _ = out_tx
                     .send(close(stream_id, stream_close::Status::StreamStatusComplete))
                     .await;
+                transfers.finish(stream_id);
                 debug!(stream_id, "outbound stream complete");
                 return;
             }
@@ -480,14 +555,17 @@ async fn run_outbound(
                     data: buf[..n].to_vec(),
                 }));
                 if out_tx.send(frame).await.is_err() {
+                    transfers.finish(stream_id);
                     return; // writer/connection gone
                 }
+                transfers.advance(stream_id, sent.load(Ordering::Relaxed));
             }
             Err(e) => {
                 warn!(stream_id, error = %e, "outbound read failed");
                 let _ = out_tx
                     .send(close(stream_id, stream_close::Status::StreamStatusIoError))
                     .await;
+                transfers.finish(stream_id);
                 return;
             }
         }
@@ -502,6 +580,16 @@ enum Landing {
     Mem(Arc<Mutex<Vec<u8>>>),
     /// Temp file to rename into place once the bytes check out.
     File(files::FileHandle),
+}
+
+impl Landing {
+    /// Uncompressed bytes written so far — the inbound progress counter.
+    fn written(&self) -> u64 {
+        match self {
+            Self::Mem(buf) => buf.lock().unwrap().len() as u64,
+            Self::File(handle) => handle.written(),
+        }
+    }
 }
 
 /// Open the sink for an inbound stream: the `AsyncWrite` the decoder feeds, plus
@@ -588,6 +676,7 @@ async fn run_inbound(
     mut rx: mpsc::Receiver<InboundMsg>,
     completed_tx: mpsc::Sender<Completed>,
     out_tx: mpsc::Sender<Envelope>,
+    transfers: Arc<Transfers>,
 ) {
     // A file sink can fail before a single byte arrives (unsafe name, absurd
     // size, no free space). Tell the sender to stop rather than let it stream a
@@ -610,12 +699,25 @@ async fn run_inbound(
         }
     };
 
+    // Label the transfer with whatever identifies it to a person: a file by
+    // name, a content form by its type.
+    let label = meta.file_name.clone().unwrap_or_else(|| meta.mime.clone());
+    transfers.begin(stream_id, Direction::Inbound, label, size);
+
     // `run_inbound_inner` owns the decoder, so by the time it returns the sink
     // (and any file it holds open) is closed — which the rename in `finalize`
     // requires on Windows.
-    let outcome = if run_inbound_inner(stream_id, compression, writer, &mut rx, &out_tx)
-        .await
-        .is_ok()
+    let outcome = if run_inbound_inner(
+        stream_id,
+        compression,
+        writer,
+        &landing,
+        &mut rx,
+        &out_tx,
+        &transfers,
+    )
+    .await
+    .is_ok()
     {
         finalize(stream_id, landing, size).await
     } else {
@@ -630,6 +732,7 @@ async fn run_inbound(
         Some((bytes, path)) => (true, bytes, path),
         None => (false, None, None),
     };
+    transfers.finish(stream_id);
     let _ = completed_tx
         .send(Completed {
             stream_id,
@@ -649,12 +752,15 @@ async fn run_inbound(
 ///
 /// Owns the decoder for its whole lifetime, so returning closes the sink — the
 /// caller can then safely rename a completed file into place.
+#[allow(clippy::too_many_arguments)]
 async fn run_inbound_inner(
     stream_id: u32,
     compression: Compression,
     writer: BoxWrite,
+    landing: &Landing,
     rx: &mut mpsc::Receiver<InboundMsg>,
     out_tx: &mpsc::Sender<Envelope>,
+    transfers: &Transfers,
 ) -> Result<(), ()> {
     let mut decoder = match decode_writer(compression, writer) {
         Ok(d) => d,
@@ -676,6 +782,9 @@ async fn run_inbound_inner(
                     let _ = out_tx.send(stream_cancel(stream_id)).await;
                     return Err(());
                 }
+                // What the sink has actually accepted, so a decompressing
+                // stream reports real progress rather than frame counts.
+                transfers.advance(stream_id, landing.written());
             }
             InboundMsg::Close(stream_close::Status::StreamStatusComplete) => {
                 if let Err(e) = decoder.shutdown().await {
@@ -726,12 +835,12 @@ mod tests {
         // Sender: its out_tx frames are routed into the receiver.
         let (s_out_tx, mut s_out_rx) = mpsc::channel::<Envelope>(8);
         let (s_done_tx, _s_done_rx) = mpsc::channel::<Completed>(1);
-        let mut sender = StreamEngine::new(s_out_tx, s_done_tx);
+        let mut sender = StreamEngine::new(s_out_tx, s_done_tx, Arc::new(Transfers::new()));
 
         // Receiver: its completed_tx delivers the result.
         let (r_out_tx, mut _r_out_rx) = mpsc::channel::<Envelope>(8);
         let (r_done_tx, mut r_done_rx) = mpsc::channel::<Completed>(1);
-        let mut receiver = StreamEngine::new(r_out_tx, r_done_tx);
+        let mut receiver = StreamEngine::new(r_out_tx, r_done_tx, Arc::new(Transfers::new()));
 
         let stream_id = receiver.open_inbound(
             compression,
@@ -739,7 +848,12 @@ mod tests {
             meta("application/octet-stream"),
             Sink::Mem,
         );
-        sender.start_outbound(stream_id, Source::Mem(raw.clone()), compression);
+        sender.start_outbound(
+            stream_id,
+            Source::Mem(raw.clone()),
+            compression,
+            "test".into(),
+        );
 
         // Pump the sender's frames into the receiver until the stream closes.
         while let Some(env) = s_out_rx.recv().await {
@@ -832,7 +946,7 @@ mod tests {
         use std::time::Duration;
         let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(8);
         let (done_tx, mut done_rx) = mpsc::channel::<Completed>(1);
-        let mut eng = StreamEngine::new(out_tx, done_tx);
+        let mut eng = StreamEngine::new(out_tx, done_tx, Arc::new(Transfers::new()));
         // Declared size 100, but the peer streams 300 raw bytes → over cap.
         let id = eng.open_inbound(
             Compression::None,
@@ -865,7 +979,7 @@ mod tests {
         use std::time::Duration;
         let (out_tx, mut _out_rx) = mpsc::channel::<Envelope>(8);
         let (done_tx, mut done_rx) = mpsc::channel::<Completed>(1);
-        let mut eng = StreamEngine::new(out_tx, done_tx);
+        let mut eng = StreamEngine::new(out_tx, done_tx, Arc::new(Transfers::new()));
         let id = eng.open_inbound(
             Compression::None,
             100,
@@ -884,6 +998,123 @@ mod tests {
             "truncated stream must report failure, not success"
         );
         assert!(done.bytes.is_none());
+    }
+
+    // ─── Progress ───────────────────────────────────────────────────────────
+
+    /// Poll until `f` yields a value, so a test doesn't race the stream task
+    /// that publishes progress.
+    async fn eventually<T>(mut f: impl FnMut() -> Option<T>) -> T {
+        for _ in 0..200 {
+            if let Some(v) = f() {
+                return v;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("condition never held");
+    }
+
+    /// An inbound transfer appears in the progress map while it runs, counts
+    /// decoded bytes against the declared total, and leaves once it ends.
+    #[tokio::test]
+    async fn inbound_progress_is_reported_then_cleared() {
+        let transfers = Arc::new(Transfers::new());
+        let (out_tx, mut _out_rx) = mpsc::channel::<Envelope>(8);
+        let (done_tx, mut done_rx) = mpsc::channel::<Completed>(1);
+        let mut eng = StreamEngine::new(out_tx, done_tx, transfers.clone());
+
+        let total = 300u64;
+        let id = eng.open_inbound(Compression::None, total, meta("text/plain"), Sink::Mem);
+        eng.on_data(id, vec![7u8; 100]).await;
+
+        let t = transfers.clone();
+        let p = eventually(move || {
+            t.snapshot()
+                .into_iter()
+                .find(|p| p.stream_id == id && p.done == 100)
+        })
+        .await;
+        assert_eq!(p.total, total);
+        assert_eq!(p.label, "text/plain", "content forms are labelled by MIME");
+        assert_eq!(p.direction, Direction::Inbound);
+        assert_eq!(p.fraction(), Some(1.0 / 3.0));
+
+        eng.on_data(id, vec![7u8; 200]).await;
+        eng.on_close(id, stream_close::Status::StreamStatusComplete)
+            .await;
+        assert!(done_rx.recv().await.expect("a report").success);
+
+        let t = transfers.clone();
+        eventually(move || t.snapshot().is_empty().then_some(())).await;
+    }
+
+    /// A file transfer is labelled by file name, and a *compressed* outbound
+    /// stream still reports the uncompressed size as its total — a progress bar
+    /// should track the payload, not the codec's output.
+    #[tokio::test]
+    async fn outbound_progress_totals_the_uncompressed_source() {
+        let dir = TempDir::new("progress-out");
+        let src = dir.path().join("big.bin");
+        // Poorly compressible, so the transfer spans several frames.
+        let body: Vec<u8> = (0..300_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 15) as u8)
+            .collect();
+        tokio::fs::write(&src, &body).await.unwrap();
+
+        let transfers = Arc::new(Transfers::new());
+        // Capacity 1 so the task is still mid-stream while we look.
+        let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(1);
+        let (done_tx, _done_rx) = mpsc::channel::<Completed>(1);
+        let mut eng = StreamEngine::new(out_tx, done_tx, transfers.clone());
+        eng.start_outbound(
+            9,
+            Source::File(src),
+            Compression::Zstd,
+            "big.bin".to_string(),
+        );
+
+        // Once a frame is out, the entry exists.
+        let _first = out_rx.recv().await.expect("a first frame");
+        let t = transfers.clone();
+        let p = eventually(move || t.snapshot().into_iter().find(|p| p.stream_id == 9)).await;
+        assert_eq!(p.direction, Direction::Outbound);
+        assert_eq!(p.label, "big.bin");
+        assert_eq!(
+            p.total,
+            body.len() as u64,
+            "total is the file's real size, not its compressed size"
+        );
+    }
+
+    /// `reset` aborts every task, so it must also drop their progress entries —
+    /// no task survives to report its own end.
+    #[tokio::test]
+    async fn reset_clears_progress() {
+        let transfers = Arc::new(Transfers::new());
+        let (out_tx, mut _out_rx) = mpsc::channel::<Envelope>(8);
+        let (done_tx, mut _done_rx) = mpsc::channel::<Completed>(1);
+        let mut eng = StreamEngine::new(out_tx, done_tx, transfers.clone());
+        let id = eng.open_inbound(Compression::None, 500, meta("text/plain"), Sink::Mem);
+        eng.on_data(id, vec![0u8; 10]).await;
+
+        let t = transfers.clone();
+        eventually(move || (!t.snapshot().is_empty()).then_some(())).await;
+        eng.reset();
+        assert!(transfers.snapshot().is_empty());
+    }
+
+    /// The counter sits below the encoder, so it sees source bytes.
+    #[tokio::test]
+    async fn counting_reader_counts_every_source_byte() {
+        let read = Arc::new(AtomicU64::new(0));
+        let mut r = CountingReader {
+            inner: Box::new(Cursor::new(vec![1u8; 5_000])),
+            read: read.clone(),
+        };
+        let mut sink = Vec::new();
+        tokio::io::copy(&mut r, &mut sink).await.unwrap();
+        assert_eq!(sink.len(), 5_000);
+        assert_eq!(read.load(Ordering::Relaxed), 5_000);
     }
 
     // ─── File sources and sinks ─────────────────────────────────────────────
@@ -961,10 +1192,10 @@ mod tests {
 
             let (s_out_tx, mut s_out_rx) = mpsc::channel::<Envelope>(8);
             let (s_done_tx, _s_done_rx) = mpsc::channel::<Completed>(1);
-            let mut sender = StreamEngine::new(s_out_tx, s_done_tx);
+            let mut sender = StreamEngine::new(s_out_tx, s_done_tx, Arc::new(Transfers::new()));
             let (r_out_tx, _r_out_rx) = mpsc::channel::<Envelope>(8);
             let (r_done_tx, mut r_done_rx) = mpsc::channel::<Completed>(1);
-            let mut receiver = StreamEngine::new(r_out_tx, r_done_tx);
+            let mut receiver = StreamEngine::new(r_out_tx, r_done_tx, Arc::new(Transfers::new()));
 
             let id = receiver.open_inbound(
                 c,
@@ -974,7 +1205,7 @@ mod tests {
                     dir: dst_dir.path().to_path_buf(),
                 },
             );
-            sender.start_outbound(id, Source::File(src.clone()), c);
+            sender.start_outbound(id, Source::File(src.clone()), c, "test".into());
             pump(&mut s_out_rx, &mut receiver).await;
 
             let done = r_done_rx.recv().await.expect("a terminal report");
@@ -998,7 +1229,7 @@ mod tests {
         let dst = TempDir::new("unsafe");
         let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(8);
         let (done_tx, mut done_rx) = mpsc::channel::<Completed>(1);
-        let mut eng = StreamEngine::new(out_tx, done_tx);
+        let mut eng = StreamEngine::new(out_tx, done_tx, Arc::new(Transfers::new()));
 
         let id = eng.open_inbound(
             Compression::None,
@@ -1036,7 +1267,7 @@ mod tests {
         let dst = TempDir::new("truncated");
         let (out_tx, _out_rx) = mpsc::channel::<Envelope>(8);
         let (done_tx, mut done_rx) = mpsc::channel::<Completed>(1);
-        let mut eng = StreamEngine::new(out_tx, done_tx);
+        let mut eng = StreamEngine::new(out_tx, done_tx, Arc::new(Transfers::new()));
 
         let id = eng.open_inbound(
             Compression::None,
@@ -1072,11 +1303,12 @@ mod tests {
         use std::time::Duration;
         let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(8);
         let (done_tx, _done_rx) = mpsc::channel::<Completed>(1);
-        let mut eng = StreamEngine::new(out_tx, done_tx);
+        let mut eng = StreamEngine::new(out_tx, done_tx, Arc::new(Transfers::new()));
         eng.start_outbound(
             3,
             Source::File(std::env::temp_dir().join("tinypipe-definitely-not-here.bin")),
             Compression::None,
+            "missing.bin".into(),
         );
         let env = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
             .await
@@ -1098,7 +1330,7 @@ mod tests {
         let dst = TempDir::new("reset");
         let (out_tx, _out_rx) = mpsc::channel::<Envelope>(8);
         let (done_tx, _done_rx) = mpsc::channel::<Completed>(1);
-        let mut eng = StreamEngine::new(out_tx, done_tx);
+        let mut eng = StreamEngine::new(out_tx, done_tx, Arc::new(Transfers::new()));
 
         let id = eng.open_inbound(
             Compression::None,
@@ -1127,9 +1359,19 @@ mod tests {
     async fn duplicate_outbound_stream_id_ignored() {
         let (out_tx, mut _out_rx) = mpsc::channel::<Envelope>(64);
         let (done_tx, _done_rx) = mpsc::channel::<Completed>(1);
-        let mut eng = StreamEngine::new(out_tx, done_tx);
-        eng.start_outbound(5, Source::Mem(vec![0u8; 200_000]), Compression::None);
-        eng.start_outbound(5, Source::Mem(vec![1u8; 200_000]), Compression::None);
+        let mut eng = StreamEngine::new(out_tx, done_tx, Arc::new(Transfers::new()));
+        eng.start_outbound(
+            5,
+            Source::Mem(vec![0u8; 200_000]),
+            Compression::None,
+            "a".into(),
+        );
+        eng.start_outbound(
+            5,
+            Source::Mem(vec![1u8; 200_000]),
+            Compression::None,
+            "b".into(),
+        );
         assert_eq!(
             eng.outbound.len(),
             1,
@@ -1141,8 +1383,13 @@ mod tests {
     async fn cancel_outbound_emits_cancelled_close() {
         let (out_tx, mut _out_rx) = mpsc::channel::<Envelope>(8);
         let (done_tx, _done_rx) = mpsc::channel::<Completed>(1);
-        let mut eng = StreamEngine::new(out_tx, done_tx);
-        eng.start_outbound(7, Source::Mem(vec![0u8; 200_000]), Compression::None);
+        let mut eng = StreamEngine::new(out_tx, done_tx, Arc::new(Transfers::new()));
+        eng.start_outbound(
+            7,
+            Source::Mem(vec![0u8; 200_000]),
+            Compression::None,
+            "c".into(),
+        );
         let env = eng.cancel_outbound(7).expect("cancel emits a close");
         match env.message.unwrap() {
             Message::StreamClose(c) => {

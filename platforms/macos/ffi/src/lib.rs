@@ -23,6 +23,8 @@ mod logger;
 
 use std::net::Ipv6Addr;
 
+use std::path::PathBuf;
+
 use tinypipe_core::{
     is_usb_link_local, Agent, AgentStateKind, AgentStateView, Candidate, KeyringStore,
 };
@@ -88,6 +90,24 @@ mod ffi {
             device_id: &str,
             tcp_port: u16,
         ) -> String;
+
+        #[swift_bridge(swift_name = "pendingDropDragId")]
+        fn pending_drop_drag_id(&self) -> u32;
+
+        #[swift_bridge(swift_name = "pendingDropFileNames")]
+        fn pending_drop_file_names(&self) -> String;
+
+        #[swift_bridge(swift_name = "pendingDropTotalBytes")]
+        fn pending_drop_total_bytes(&self) -> u64;
+
+        #[swift_bridge(swift_name = "setFileDestination")]
+        fn set_file_destination(&self, drag_id: u32, dir: &str) -> String;
+
+        #[swift_bridge(swift_name = "rejectDrag")]
+        fn reject_drag(&self, drag_id: u32) -> String;
+
+        #[swift_bridge(swift_name = "transfersTsv")]
+        fn transfers_tsv(&self) -> String;
 
         #[swift_bridge(swift_name = "stateVersion")]
         fn state_version(&self) -> u64;
@@ -187,6 +207,83 @@ impl AgentHandle {
             .unwrap()
             .is_autostart_enabled()
             .unwrap_or(false)
+    }
+
+    // ─── Dropped-file destinations ──────────────────────────────────────────
+    //
+    // Core surfaces a dropped drag and waits; the policy (prompt, remember,
+    // "don't ask again") is Swift's. See `tinypipe_core::drag`.
+
+    /// `drag_id` of the drop waiting for a destination, or `0` when none is —
+    /// real ids start at 1, so `0` is an unambiguous "nothing pending".
+    pub fn pending_drop_drag_id(&self) -> u32 {
+        self.with_state(|s| s.pending_destination.as_ref().map_or(0, |p| p.drag_id))
+    }
+
+    /// The pending drop's file names, newline-separated (empty when none).
+    ///
+    /// Safe to split on `\n`: these names are already sanitized, and
+    /// `tinypipe_core::sanitize_file_name` rejects control characters — so a
+    /// name can never contain a newline.
+    pub fn pending_drop_file_names(&self) -> String {
+        self.with_state(|s| {
+            s.pending_destination
+                .as_ref()
+                .map(|p| p.file_names.join("\n"))
+                .unwrap_or_default()
+        })
+    }
+
+    /// Total uncompressed bytes the pending drop will transfer, for the prompt.
+    pub fn pending_drop_total_bytes(&self) -> u64 {
+        self.with_state(|s| s.pending_destination.as_ref().map_or(0, |p| p.total_bytes))
+    }
+
+    /// Answer the prompt: land drop `drag_id`'s files in `dir`, which must
+    /// already exist. Empty string on success, else the error.
+    pub fn set_file_destination(&self, drag_id: u32, dir: &str) -> String {
+        match self
+            .inner
+            .as_ref()
+            .unwrap()
+            .set_file_destination(drag_id, PathBuf::from(dir))
+        {
+            Ok(()) => String::new(),
+            Err(e) => format!("{e}"),
+        }
+    }
+
+    /// Decline drop `drag_id`; nothing is transferred.
+    pub fn reject_drag(&self, drag_id: u32) -> String {
+        match self.inner.as_ref().unwrap().reject_drag(drag_id) {
+            Ok(()) => String::new(),
+            Err(e) => format!("{e}"),
+        }
+    }
+
+    /// Transfers in flight, one per line, as
+    /// `stream_id \t direction \t label \t done \t total`.
+    ///
+    /// Tab/newline separated rather than a bridged struct array, matching the
+    /// flat style of the rest of this bridge. Unambiguous for the same reason as
+    /// [`Self::pending_drop_file_names`]: a label is a sanitized file name or a
+    /// MIME type, neither of which can contain a tab or a newline.
+    ///
+    /// Poll this from a timer — progress moves once per frame, far too often for
+    /// the `waitForState` push channel (see `tinypipe_core::progress`).
+    pub fn transfers_tsv(&self) -> String {
+        let mut out = String::new();
+        for t in self.inner.as_ref().unwrap().transfers() {
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\n",
+                t.stream_id,
+                t.direction.as_str(),
+                t.label,
+                t.done,
+                t.total
+            ));
+        }
+        out
     }
 
     /// Swap the live `tracing` filter for the spec string. Empty string

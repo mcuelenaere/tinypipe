@@ -764,7 +764,9 @@ mod tests {
     /// chosen directory, byte-exact.
     #[tokio::test]
     async fn dropped_file_transfers_into_the_destination() {
+        use crate::progress::Transfers;
         use crate::stream::{Completed, Source, StreamEngine};
+        use std::sync::Arc;
         use tinypipe_protocol::v1::envelope::Message;
         use tokio::sync::mpsc;
 
@@ -778,11 +780,11 @@ mod tests {
         // The peer that announced the drag (it serves the bytes).
         let (s_out_tx, mut s_out_rx) = mpsc::channel::<Envelope>(8);
         let (s_done_tx, _s_done_rx) = mpsc::channel::<Completed>(1);
-        let mut sender = StreamEngine::new(s_out_tx, s_done_tx);
+        let mut sender = StreamEngine::new(s_out_tx, s_done_tx, Arc::new(Transfers::new()));
         // Us: the proxy landing the files.
         let (r_out_tx, mut _r_out_rx) = mpsc::channel::<Envelope>(8);
         let (r_done_tx, mut r_done_rx) = mpsc::channel::<Completed>(1);
-        let mut receiver = StreamEngine::new(r_out_tx, r_done_tx);
+        let mut receiver = StreamEngine::new(r_out_tx, r_done_tx, Arc::new(Transfers::new()));
 
         let mut d = DragDriver::new();
         let mut rep = file_rep(0, "dropped.bin", body.len() as u64);
@@ -803,7 +805,12 @@ mod tests {
         let stream_id =
             receiver.open_inbound(req.compression, req.size, req.meta.clone(), req.sink());
         let _open = d.stream_open_for(req, stream_id);
-        sender.start_outbound(stream_id, Source::File(src), req.compression);
+        sender.start_outbound(
+            stream_id,
+            Source::File(src),
+            req.compression,
+            "dropped.bin".into(),
+        );
 
         while let Some(env) = s_out_rx.recv().await {
             match env.message.unwrap() {

@@ -30,6 +30,40 @@ public enum AgentState: String, CaseIterable, Sendable {
     case unknown
 }
 
+/// A drag dropped on this machine whose files need a destination directory.
+/// Mirrors `tinypipe_core::drag::PendingDrop`.
+public struct PendingDrop: Equatable, Sendable {
+    public let dragId: UInt32
+    public let fileNames: [String]
+    public let totalBytes: UInt64
+
+    /// "3 files (12.4 MB)" — ready for a prompt's message line.
+    public var summary: String {
+        let count = fileNames.count == 1 ? "1 file" : "\(fileNames.count) files"
+        let size = ByteCountFormatter.string(fromByteCount: Int64(totalBytes), countStyle: .file)
+        return "\(count) (\(size))"
+    }
+}
+
+/// One transfer in flight. Mirrors `tinypipe_core::progress::StreamProgress`.
+public struct TransferProgress: Identifiable, Equatable, Sendable {
+    public let streamId: UInt32
+    /// `true` when we're receiving, `false` when sending.
+    public let inbound: Bool
+    /// A file name, or the MIME type of a clipboard flavor.
+    public let label: String
+    public let done: UInt64
+    public let total: UInt64
+
+    public var id: UInt32 { streamId }
+
+    /// Completed fraction, or `nil` when the size isn't known (show an
+    /// indeterminate indicator).
+    public var fraction: Double? {
+        total == 0 ? nil : min(1.0, Double(done) / Double(total))
+    }
+}
+
 @MainActor
 @Observable
 public final class AgentObservable {
@@ -42,11 +76,27 @@ public final class AgentObservable {
     public private(set) var lastMessage: String = ""
     public private(set) var autostartEnabled: Bool = false
 
+    /// Set while a dropped drag waits for a destination. Answer it with
+    /// [`setFileDestination`] or [`rejectDrag`].
+    public private(set) var pendingDrop: PendingDrop?
+
+    /// Called when a drop needs a destination *and* no remembered choice
+    /// applies. The app layer installs this to present a folder picker; the
+    /// silent remembered-folder path never invokes it.
+    @ObservationIgnored public var pendingDropHandler: ((PendingDrop) -> Void)?
+
     /// UserDefaults key for the Settings → Advanced "Enable debug logs"
     /// toggle. `Bool` (missing key == `false`). Exposed publicly so
     /// `SettingsWindow` can read/write the same key without duplicating
     /// the string literal.
     public static let userDefaultsDebugLogsKey = "app.tinypipe.debugLogsEnabled"
+
+    /// UserDefaults key holding the folder dropped files go to.
+    public static let userDefaultsDropDirectoryKey = "app.tinypipe.dropDirectory"
+
+    /// UserDefaults key for "Don't ask again" — when set, a drop is answered
+    /// with the remembered folder without prompting.
+    public static let userDefaultsDropAlwaysUseKey = "app.tinypipe.dropAlwaysUseDirectory"
 
     /// EnvFilter spec applied when the debug-logs toggle is on. Kept as
     /// a constant so the UI and the install-time bootstrap can't drift.
@@ -146,6 +196,102 @@ public final class AgentObservable {
         return err.isEmpty ? nil : err
     }
 
+    // MARK: - Dropped files
+
+    /// Land drop `dragId`'s files in `directory`, which must already exist.
+    /// Returns `nil` on success or an error message.
+    @discardableResult
+    public func setFileDestination(dragId: UInt32, directory: String) -> String? {
+        let err = handle.setFileDestination(dragId, directory).toString()
+        refresh()
+        return err.isEmpty ? nil : err
+    }
+
+    /// Decline drop `dragId`; nothing is transferred.
+    @discardableResult
+    public func rejectDrag(dragId: UInt32) -> String? {
+        let err = handle.rejectDrag(dragId).toString()
+        refresh()
+        return err.isEmpty ? nil : err
+    }
+
+    /// The folder dropped files go to, if the user has chosen one.
+    public var rememberedDropDirectory: String? {
+        UserDefaults.standard.string(forKey: Self.userDefaultsDropDirectoryKey)
+    }
+
+    /// Whether a remembered folder is used without prompting.
+    public var alwaysUseRememberedDropDirectory: Bool {
+        UserDefaults.standard.bool(forKey: Self.userDefaultsDropAlwaysUseKey)
+    }
+
+    /// Persist the user's choice from the folder prompt.
+    public func rememberDropDirectory(_ directory: String, alwaysUse: Bool) {
+        UserDefaults.standard.set(directory, forKey: Self.userDefaultsDropDirectoryKey)
+        UserDefaults.standard.set(alwaysUse, forKey: Self.userDefaultsDropAlwaysUseKey)
+    }
+
+    /// Transfers in flight right now.
+    ///
+    /// A snapshot rather than an observable field: progress advances once per
+    /// ~63 KiB frame, so pushing it through the state channel would wake this
+    /// object thousands of times per file. Call it when you're about to draw —
+    /// e.g. as the menu opens, or from a timer while a progress view is visible.
+    public func currentTransfers() -> [TransferProgress] {
+        handle.transfersTsv().toString()
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .compactMap { line in
+                // stream_id \t direction \t label \t done \t total
+                let f = line.split(separator: "\t", omittingEmptySubsequences: false)
+                guard f.count == 5,
+                      let streamId = UInt32(f[0]),
+                      let done = UInt64(f[3]),
+                      let total = UInt64(f[4])
+                else { return nil }
+                return TransferProgress(
+                    streamId: streamId,
+                    inbound: f[1] == "inbound",
+                    label: String(f[2]),
+                    done: done,
+                    total: total
+                )
+            }
+    }
+
+    /// Decide what to do about a drop that just arrived: answer it silently from
+    /// the remembered folder, or hand it to the UI to ask.
+    private func handlePendingDrop(_ drop: PendingDrop) {
+        if alwaysUseRememberedDropDirectory,
+           let dir = rememberedDropDirectory,
+           isUsableDirectory(dir) {
+            setFileDestination(dragId: drop.dragId, directory: dir)
+            return
+        }
+        pendingDropHandler?(drop)
+    }
+
+    /// A remembered folder can go away (unmounted, deleted, renamed). Falling
+    /// back to a prompt beats failing the drop.
+    private func isUsableDirectory(_ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
+        return exists && isDir.boolValue && FileManager.default.isWritableFile(atPath: path)
+    }
+
+    private func readPendingDrop() -> PendingDrop? {
+        let dragId = handle.pendingDropDragId()
+        // Real drag ids start at 1, so 0 means nothing is pending.
+        guard dragId != 0 else { return nil }
+        let names = handle.pendingDropFileNames().toString()
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map(String.init)
+        return PendingDrop(
+            dragId: dragId,
+            fileNames: names,
+            totalBytes: handle.pendingDropTotalBytes()
+        )
+    }
+
     /// Apply a new `tracing` EnvFilter spec immediately. Returns `nil`
     /// on success or an error message if the spec doesn't parse. Does
     /// **not** persist — the caller (typically Settings UI) writes to
@@ -180,6 +326,16 @@ public final class AgentObservable {
         deviceSerial = handle.deviceSerial().toString()
         lastMessage = handle.lastMessage().toString()
         autostartEnabled = handle.isAutostartEnabled()
+
+        // Only act on a *change*: `refresh()` runs on every state push, and the
+        // same drop staying pending must not re-prompt.
+        let newDrop = readPendingDrop()
+        if newDrop != pendingDrop {
+            pendingDrop = newDrop
+            if let drop = newDrop {
+                handlePendingDrop(drop)
+            }
+        }
 
         // Pause mDNS browsing while connected, resume on disconnect.
         // Once Authenticated we don't need more candidates; and the

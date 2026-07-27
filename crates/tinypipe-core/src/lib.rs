@@ -20,6 +20,7 @@ pub mod clipboard;
 pub mod discovery;
 pub mod drag;
 pub mod files;
+pub mod progress;
 pub mod secrets;
 pub mod stream;
 pub mod transport;
@@ -33,6 +34,7 @@ pub use clipboard::{
 pub use discovery::{is_usb_link_local, Candidate};
 pub use drag::{DragDriver, DragError, PendingDrop};
 pub use files::{sanitize_file_name, FileError};
+pub use progress::{Direction, StreamProgress, Transfers};
 pub use secrets::{KeyringStore, TokenStore, TokenStoreError};
 pub use stream::{
     Completed, ItemMeta, PullReq, PullSource, Sink, Source, StreamEngine, StreamError,
