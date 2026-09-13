@@ -343,7 +343,10 @@ fn load_tray_icon() -> Option<Icon> {
         return None;
     }
     buf.truncate(info.line_size * info.height as usize);
-    for px in buf.chunks_exact_mut(4) {
+    // `as_chunks_mut` rather than `chunks_exact_mut(4)`: the compiler knows the
+    // width statically, so each pixel is a `[u8; 4]` and the rotate needs no
+    // bounds checks (clippy::chunks_exact_to_as_chunks).
+    for px in buf.as_chunks_mut::<4>().0 {
         px.rotate_right(1); // RGBA → ARGB
     }
     Some(Icon {
