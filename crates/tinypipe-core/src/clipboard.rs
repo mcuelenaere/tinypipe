@@ -335,7 +335,7 @@ pub(crate) fn is_applicable_mime(mime: &str) -> bool {
 
 /// Parse a `text/uri-list` body into bare file paths: trim each line, drop
 /// blanks and `#` comments, and turn each entry into a local path.
-fn parse_uri_list(bytes: &[u8]) -> Result<Vec<String>, ClipboardError> {
+pub(crate) fn parse_uri_list(bytes: &[u8]) -> Result<Vec<String>, ClipboardError> {
     let s = std::str::from_utf8(bytes)
         .map_err(|e| ClipboardError::Backend(format!("text/uri-list not UTF-8: {e}")))?;
     Ok(s.lines()
@@ -481,6 +481,45 @@ mod tests {
         };
         let cloned = r.clone();
         assert_eq!(r, cloned);
+    }
+
+    /// The `text/uri-list` we hand the OS must survive being parsed back, on
+    /// every platform. A Windows URI carries a leading slash before the drive
+    /// (`file:///C:/…`) that is part of the URI, not the path — stripping only
+    /// the scheme leaves `/C:/…`, which names nothing. Pure string logic, so
+    /// this runs (and would have caught that) on any host.
+    #[test]
+    fn uri_list_round_trips_posix_and_windows_paths() {
+        let posix = vec![PathBuf::from("/tmp/a.txt")];
+        let body = uri_list_for_paths(&posix);
+        assert_eq!(
+            String::from_utf8(body.clone()).unwrap(),
+            "file:///tmp/a.txt\n"
+        );
+        assert_eq!(
+            parse_uri_list(&body).unwrap(),
+            vec!["/tmp/a.txt".to_string()]
+        );
+
+        // A Windows path picks up the URI's leading slash and forward
+        // separators on the way out, and loses them again on the way back.
+        let windows = vec![PathBuf::from(r"C:\dir\x.txt")];
+        let body = uri_list_for_paths(&windows);
+        assert_eq!(
+            String::from_utf8(body.clone()).unwrap(),
+            "file:///C:/dir/x.txt\n"
+        );
+        assert_eq!(
+            parse_uri_list(&body).unwrap(),
+            vec!["C:/dir/x.txt".to_string()]
+        );
+
+        // The drive-letter rule must not eat a leading slash from a real path.
+        assert_eq!(
+            path_from_uri("file:///etc/hosts"),
+            PathBuf::from("/etc/hosts")
+        );
+        assert_eq!(path_from_uri("/bare/path"), PathBuf::from("/bare/path"));
     }
 
     #[test]

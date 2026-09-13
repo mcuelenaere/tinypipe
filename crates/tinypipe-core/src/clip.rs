@@ -1461,10 +1461,13 @@ mod tests {
         let writes = sink.writes();
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0][0].mime, MIME_URI_LIST);
-        let body = String::from_utf8(writes[0][0].bytes.clone()).unwrap();
-        let path = PathBuf::from(body.trim().trim_start_matches("file://"));
+        // Parse with the same function the bridge uses, so this asserts the
+        // real `uri_list_for_paths` -> `parse_uri_list` round-trip. Stripping
+        // "file://" by hand here would leave "/C:/..." on Windows.
+        let paths = crate::clipboard::parse_uri_list(&writes[0][0].bytes).unwrap();
+        assert_eq!(paths.len(), 1, "one file was offered");
         assert_eq!(
-            tokio::fs::read(&path).await.unwrap(),
+            tokio::fs::read(&paths[0]).await.unwrap(),
             b"hello",
             "the inlined bytes must be on disk at the advertised path"
         );
