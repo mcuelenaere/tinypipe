@@ -231,6 +231,14 @@ public final class AgentObservable {
         UserDefaults.standard.set(alwaysUse, forKey: Self.userDefaultsDropAlwaysUseKey)
     }
 
+    /// Forget the remembered folder, so the next drop asks again. Without this
+    /// the prompt's "always save here" checkbox would be a one-way door: once
+    /// set, the prompt never reappears to offer it back.
+    public func forgetDropDirectory() {
+        UserDefaults.standard.removeObject(forKey: Self.userDefaultsDropDirectoryKey)
+        UserDefaults.standard.removeObject(forKey: Self.userDefaultsDropAlwaysUseKey)
+    }
+
     /// Transfers in flight right now.
     ///
     /// A snapshot rather than an observable field: progress advances once per

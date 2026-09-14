@@ -1,7 +1,7 @@
 //
 //  SettingsWindow.swift
 //  Small pane for v1 preferences: autostart toggle, device info, forget-token
-//  button, and a debug-logs toggle under Advanced.
+//  button, where dropped files land, and a debug-logs toggle under Advanced.
 //
 
 import SwiftUI
@@ -17,6 +17,12 @@ struct SettingsWindow: View {
     /// in `onAppear` from `UserDefaults` so the checkbox matches whatever
     /// `AgentObservable.init` already pushed to Rust at app launch.
     @State private var debugLogsEnabled: Bool = false
+
+    /// Mirrors the "Always save dropped files here" choice made in the drop
+    /// prompt. Without this, ticking it there would be a one-way door — the
+    /// prompt never appears again to offer the checkbox back.
+    @State private var alwaysUseDropDirectory: Bool = false
+    @State private var dropDirectory: String = ""
 
     var body: some View {
         Form {
@@ -54,6 +60,24 @@ struct SettingsWindow: View {
                 .disabled(agent.stateKind == .absent)
             }
 
+            Section("Dropped files") {
+                if dropDirectory.isEmpty {
+                    Text("You'll be asked where to save each drop.")
+                        .foregroundStyle(.secondary)
+                        .font(.callout)
+                } else {
+                    LabeledContent("Folder", value: abbreviate(dropDirectory))
+                    Toggle("Always save dropped files here", isOn: $alwaysUseDropDirectory)
+                        .onChange(of: alwaysUseDropDirectory) { _, newValue in
+                            agent.rememberDropDirectory(dropDirectory, alwaysUse: newValue)
+                        }
+                    Button("Forget this folder") {
+                        agent.forgetDropDirectory()
+                        refreshDropSettings()
+                    }
+                }
+            }
+
             Section("Advanced settings") {
                 Toggle("Enable debug logs", isOn: $debugLogsEnabled)
                     .onChange(of: debugLogsEnabled) { _, _ in applyDebugLogs() }
@@ -74,12 +98,23 @@ struct SettingsWindow: View {
             autostartLocal = agent.autostartEnabled
             debugLogsEnabled = UserDefaults.standard.bool(
                 forKey: AgentObservable.userDefaultsDebugLogsKey)
+            refreshDropSettings()
         }
         // Keep the local toggle in sync if the agent's view of autostart
         // changes externally (e.g. via the smoke CLI).
         .onChange(of: agent.autostartEnabled) { _, newValue in
             autostartLocal = newValue
         }
+    }
+
+    private func refreshDropSettings() {
+        dropDirectory = agent.rememberedDropDirectory ?? ""
+        alwaysUseDropDirectory = agent.alwaysUseRememberedDropDirectory
+    }
+
+    /// `~`-relative where possible, so a long home path stays readable.
+    private func abbreviate(_ path: String) -> String {
+        (path as NSString).abbreviatingWithTildeInPath
     }
 
     /// Apply the checkbox state: push the matching EnvFilter spec to Rust
