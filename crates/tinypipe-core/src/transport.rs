@@ -387,7 +387,7 @@ fn map_http_status(status: u16) -> TransportError {
     }
 }
 
-/// Our `Capabilities.user_agent` — informational, like an HTTP User-Agent.
+/// Our `AgentHello.user_agent` — informational, like an HTTP User-Agent.
 pub const USER_AGENT: &str = concat!("tinypipe/", env!("CARGO_PKG_VERSION"));
 
 /// What an `AgentHello` signature covers, ahead of the client's nonce.
@@ -410,8 +410,8 @@ pub fn build_agent_hello(seed: &[u8; 32], nonce: &[u8]) -> Envelope {
         Vec::new()
     };
     codec::envelope_with(envelope::Message::AgentHello(AgentHello {
+        user_agent: USER_AGENT.to_string(),
         capabilities: Some(Capabilities {
-            user_agent: USER_AGENT.to_string(),
             supported_compressions: vec![
                 Compression::None as i32,
                 Compression::Deflate as i32,
@@ -481,8 +481,8 @@ mod tests {
         let Some(envelope::Message::AgentHello(h)) = env.message else {
             panic!("expected AgentHello envelope");
         };
+        assert!(!h.user_agent.is_empty());
         let caps = h.capabilities.unwrap();
-        assert!(!caps.user_agent.is_empty());
         // Files can arrive by drag as well as by clipboard.
         assert!(caps
             .supported_features
@@ -521,7 +521,6 @@ mod tests {
     #[test]
     fn parse_peer_capabilities_happy_path() {
         let caps = parse_peer_capabilities(Some(Capabilities {
-            user_agent: "regi/1.2".into(),
             supported_compressions: vec![Compression::None as i32, Compression::Deflate as i32],
             supported_features: vec![Feature::ClipboardV1 as i32],
         }));
@@ -535,7 +534,6 @@ mod tests {
         // Spec-compliant senders always advertise NONE; defensive coding
         // injects it anyway if the sender forgot — or sent no capabilities.
         let caps = parse_peer_capabilities(Some(Capabilities {
-            user_agent: String::new(),
             supported_compressions: vec![Compression::Deflate as i32],
             supported_features: vec![],
         }));

@@ -53,14 +53,14 @@ message Envelope {
   uint32 version = 1;  // = 1 for v1
   oneof message {
     ClientHello    client_hello    = 2;
-    ClipboardOffer clipboard_offer = 3;
-    DragOffer      drag_offer      = 4;
-    DragEnd        drag_end        = 5;
-    StreamOpen     stream_open     = 6;
-    StreamData     stream_data     = 7;
-    StreamClose    stream_close    = 8;
-    StreamCancel   stream_cancel   = 9;
-    AgentHello     agent_hello     = 10;
+    AgentHello     agent_hello     = 3;
+    ClipboardOffer clipboard_offer = 4;
+    DragOffer      drag_offer      = 5;
+    DragEnd        drag_end        = 6;
+    StreamOpen     stream_open     = 7;
+    StreamData     stream_data     = 8;
+    StreamClose    stream_close    = 9;
+    StreamCancel   stream_cancel   = 10;
   }
 }
 
@@ -78,18 +78,18 @@ message Envelope {
 
 // What an endpoint can do. Both hellos carry one.
 message Capabilities {
-  string user_agent = 1;                            // informational only, like an HTTP User-Agent ("tinypipe/0.1", "regi/1.2")
-  repeated Compression supported_compressions = 2;  // algorithms the sender can DECODE; MUST include COMPRESSION_NONE
-  repeated Feature     supported_features     = 3;  // features the sender supports
+  repeated Compression supported_compressions = 1;  // algorithms the sender can DECODE; MUST include COMPRESSION_NONE
+  repeated Feature     supported_features     = 2;  // features the sender supports
 }
 
 // Client → agent, first on every bridge.
 message ClientHello {
-  Capabilities capabilities = 1;
+  string user_agent = 1;  // informational only, like an HTTP User-Agent ("regi/1.2")
+  Capabilities capabilities = 2;
   // 32 fresh random bytes, new for every ClientHello. The agent signs them
   // (see AgentHello.signature), which is what makes the agent's proof of
   // identity worthless to replay on any other connection.
-  bytes nonce = 2;
+  bytes nonce = 3;
 }
 
 // Agent → client, in reply to every ClientHello.
@@ -109,9 +109,12 @@ message ClientHello {
 // then closes the agent's WS with code 4003 — and remembers the denial so a
 // reconnect doesn't ask again.
 message AgentHello {
-  Capabilities capabilities = 1;
-  bytes public_key = 2;  // 32-byte Ed25519 public key
-  bytes signature  = 3;  // 64 bytes; empty when the ClientHello's nonce wasn't 32 bytes (never sign a replayable value)
+  // Informational, like an HTTP User-Agent ("tinypipe/0.1"). Self-asserted:
+  // it names the app in the operator's prompt, `public_key` identifies it.
+  string user_agent = 1;
+  Capabilities capabilities = 2;
+  bytes public_key = 3;  // 32-byte Ed25519 public key
+  bytes signature  = 4;  // 64 bytes; empty when the ClientHello's nonce wasn't 32 bytes (never sign a replayable value)
 }
 
 // Payload is the content of one clipboard event or one drag — a list of

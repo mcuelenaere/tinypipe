@@ -65,8 +65,8 @@ mod tests {
 
     fn hello_envelope() -> Envelope {
         envelope_with(envelope::Message::ClientHello(ClientHello {
+            user_agent: "tinypipe/test".into(),
             capabilities: Some(Capabilities {
-                user_agent: "tinypipe/test".into(),
                 supported_compressions: vec![Compression::None as i32, Compression::Deflate as i32],
                 supported_features: vec![Feature::ClipboardV1 as i32],
             }),
@@ -83,8 +83,8 @@ mod tests {
         let msg = back.message.unwrap();
         match msg {
             envelope::Message::ClientHello(h) => {
+                assert_eq!(h.user_agent, "tinypipe/test");
                 let caps = h.capabilities.unwrap();
-                assert_eq!(caps.user_agent, "tinypipe/test");
                 assert_eq!(caps.supported_compressions.len(), 2);
                 assert_eq!(caps.supported_features.len(), 1);
                 assert_eq!(h.nonce, vec![7; 32]);
