@@ -21,8 +21,6 @@ pub const WIRE_VERSION: u32 = 1;
 pub enum CodecError {
     #[error("prost decode: {0}")]
     Decode(#[from] prost::DecodeError),
-    #[error("prost encode: {0}")]
-    Encode(#[from] prost::EncodeError),
     #[error("unsupported wire version {got} (this build speaks {expected})")]
     UnsupportedVersion { got: u32, expected: u32 },
     #[error("envelope missing the `message` oneof field")]
@@ -30,14 +28,8 @@ pub enum CodecError {
 }
 
 /// Serialize one envelope to its on-the-wire bytes.
-///
-/// Panics if `env.message` is `None` — the typed API of [`v1::Envelope`]
-/// keeps this from happening at compile-time on the senders we control, but
-/// fuzz callers should pre-check.
-pub fn encode_envelope(env: &Envelope) -> Result<Vec<u8>, CodecError> {
-    let mut buf = Vec::with_capacity(env.encoded_len());
-    env.encode(&mut buf)?;
-    Ok(buf)
+pub fn encode_envelope(env: &Envelope) -> Vec<u8> {
+    env.encode_to_vec()
 }
 
 /// Decode one envelope, validating `version` and presence of the oneof.
@@ -82,7 +74,7 @@ mod tests {
     #[test]
     fn hello_roundtrip() {
         let env = hello_envelope();
-        let bytes = encode_envelope(&env).unwrap();
+        let bytes = encode_envelope(&env);
         let back = decode_envelope(&bytes).unwrap();
         assert_eq!(back.version, 1);
         let msg = back.message.unwrap();
@@ -100,7 +92,7 @@ mod tests {
     fn decode_rejects_wrong_version() {
         let mut env = hello_envelope();
         env.version = 2;
-        let bytes = encode_envelope(&env).unwrap();
+        let bytes = encode_envelope(&env);
         let err = decode_envelope(&bytes).unwrap_err();
         assert!(matches!(
             err,
@@ -117,7 +109,7 @@ mod tests {
             version: 1,
             message: None,
         };
-        let bytes = encode_envelope(&env).unwrap();
+        let bytes = encode_envelope(&env);
         let err = decode_envelope(&bytes).unwrap_err();
         assert!(matches!(err, CodecError::EmptyOneof));
     }

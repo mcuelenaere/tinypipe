@@ -883,7 +883,7 @@ const COMPLETED_QUEUE: usize = 4;
 /// never on the reader. The loop demuxes inbound frames, drives the clipboard
 /// planner, and applies completed inbound streams to the OS clipboard.
 async fn run_session(
-    mut conn: Connection,
+    conn: Connection,
     cmd_rx: &mut mpsc::UnboundedReceiver<AgentCommand>,
     token_store: &Arc<dyn TokenStore + Send + Sync>,
     hub: &Arc<StateHub>,
@@ -895,7 +895,7 @@ async fn run_session(
         Err(e) => {
             warn!(error = %e, "ClipboardBridge::new failed; running without clipboard sync");
             // Still drain the WS so we can detect close + reconnect.
-            return drain_until_close(&mut conn).await;
+            return drain_until_close(conn).await;
         }
     };
 
@@ -1303,9 +1303,10 @@ fn publish_drag_state(hub: &Arc<StateHub>, drag: &DragDriver) {
     });
 }
 
-async fn drain_until_close(conn: &mut Connection) -> SessionExit {
+async fn drain_until_close(conn: Connection) -> SessionExit {
+    let (_sink, mut reader) = conn.split();
     loop {
-        match conn.next_envelope().await {
+        match reader.next_envelope().await {
             Ok(None) | Err(_) => return SessionExit::Reconnect,
             Ok(Some(_)) => {}
         }

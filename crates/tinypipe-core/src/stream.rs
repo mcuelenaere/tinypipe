@@ -883,8 +883,7 @@ mod tests {
                 Message::StreamData(d) => {
                     let enc = codec::encode_envelope(&codec::envelope_with(Message::StreamData(
                         d.clone(),
-                    )))
-                    .unwrap();
+                    )));
                     assert!(enc.len() <= 64 * 1024, "frame exceeds cap: {}", enc.len());
                     receiver.on_data(d.stream_id, d.data).await;
                 }
