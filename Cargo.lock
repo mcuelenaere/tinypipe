@@ -2778,7 +2778,6 @@ dependencies = [
  "http",
  "keyring-core",
  "libc",
- "pin-project-lite",
  "rustls",
  "rustls-pki-types",
  "thiserror",

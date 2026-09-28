@@ -14,7 +14,6 @@
 //  code. SwiftUI views `import TinypipeCore` and never see `AgentHandle`
 //  or the C-bridge symbols directly.
 
-import Combine
 import Foundation
 import TinypipeFFI
 
@@ -68,7 +67,6 @@ public struct TransferProgress: Identifiable, Equatable, Sendable {
 @Observable
 public final class AgentObservable {
     @ObservationIgnored private let handle: AgentHandle
-    @ObservationIgnored private var observerThread: Thread?
     @ObservationIgnored private let discovery: Discovery
 
     public private(set) var stateKind: AgentState = .absent
@@ -394,6 +392,5 @@ public final class AgentObservable {
         thread.name = "tinypipe.AgentObservable.observer"
         thread.qualityOfService = .utility
         thread.start()
-        observerThread = thread
     }
 }

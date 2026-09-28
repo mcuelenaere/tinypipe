@@ -27,10 +27,8 @@ use thiserror::Error;
 
 use tinypipe_protocol::TOKEN_LEN;
 
-/// Default keychain service identifier. Bundled apps may want to override
-/// (e.g. `dev.tinypipe.token` for an unsigned dev build vs. the signed prod
-/// build) so they don't share secrets.
-pub const DEFAULT_SERVICE: &str = "app.tinypipe.token";
+/// Keychain service identifier.
+const SERVICE: &str = "app.tinypipe.token";
 
 /// Account identifier used by the Phase-0 stub before discovery is wired up.
 /// Phase 5 (Agent rebuild) rewrites the keychain account to be the KVM
@@ -64,24 +62,17 @@ pub trait TokenStore {
 
 /// OS-keychain-backed token store (Keychain on macOS / Credential Manager on
 /// Windows / Secret Service on Linux).
-pub struct KeyringStore {
-    service: String,
-}
+#[derive(Default)]
+pub struct KeyringStore;
 
 impl KeyringStore {
     pub fn new() -> Self {
-        Self::with_service(DEFAULT_SERVICE)
-    }
-
-    pub fn with_service(service: impl Into<String>) -> Self {
-        Self {
-            service: service.into(),
-        }
+        Self
     }
 
     fn entry(&self, device_serial: &str) -> Result<keyring_core::Entry, TokenStoreError> {
         ensure_default_store()?;
-        Ok(keyring_core::Entry::new(&self.service, device_serial)?)
+        Ok(keyring_core::Entry::new(SERVICE, device_serial)?)
     }
 }
 
@@ -121,12 +112,6 @@ fn open_platform_store() -> Result<Arc<CredentialStore>, keyring_core::Error> {
 fn open_platform_store() -> Result<Arc<CredentialStore>, keyring_core::Error> {
     let store: Arc<CredentialStore> = zbus_secret_service_keyring_store::Store::new()?;
     Ok(store)
-}
-
-impl Default for KeyringStore {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl TokenStore for KeyringStore {

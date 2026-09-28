@@ -49,16 +49,6 @@ pub struct StreamProgress {
     pub total: u64,
 }
 
-impl StreamProgress {
-    /// Completed fraction in `0.0..=1.0`, or `None` when `total` is unknown.
-    pub fn fraction(&self) -> Option<f64> {
-        if self.total == 0 {
-            return None;
-        }
-        Some((self.done.min(self.total) as f64) / (self.total as f64))
-    }
-}
-
 /// Progress for every in-flight transfer. Cloneable via `Arc`; the agent holds
 /// one and hands it to each session's streaming engine.
 #[derive(Default, Debug)]
@@ -152,23 +142,5 @@ mod tests {
         t.finish(1);
         t.advance(1, 5);
         assert!(t.snapshot().is_empty());
-    }
-
-    #[test]
-    fn fraction_handles_unknown_and_overshoot() {
-        let mut p = StreamProgress {
-            stream_id: 1,
-            direction: Direction::Inbound,
-            label: "x".into(),
-            done: 0,
-            total: 0,
-        };
-        assert_eq!(p.fraction(), None, "unknown total is indeterminate");
-        p.total = 200;
-        p.done = 50;
-        assert_eq!(p.fraction(), Some(0.25));
-        // A sender that overshoots its declared size must not report >100%.
-        p.done = 500;
-        assert_eq!(p.fraction(), Some(1.0));
     }
 }

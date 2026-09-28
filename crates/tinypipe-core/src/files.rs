@@ -240,11 +240,6 @@ impl FileHandle {
         self.written.load(Ordering::Relaxed)
     }
 
-    /// The temp file's path, for diagnostics.
-    pub fn temp_path(&self) -> &Path {
-        &self.temp
-    }
-
     /// Claim a free destination name and atomically move the finished temp file
     /// onto it. Returns the final path.
     ///
@@ -607,7 +602,7 @@ mod tests {
         w.write_all(b"half").await.unwrap();
         assert!(!dir.path().join("big.bin").exists(), "no partial publish");
         assert!(h
-            .temp_path()
+            .temp
             .file_name()
             .unwrap()
             .to_str()
@@ -622,7 +617,7 @@ mod tests {
         let dir = TempDir::new("abort");
         let (mut w, h) = create(dir.path(), "gone.txt", 10).await.unwrap();
         w.write_all(b"partial").await.unwrap();
-        let temp = h.temp_path().to_path_buf();
+        let temp = h.temp.clone();
         assert!(temp.exists());
         drop(w);
         drop(h);
@@ -659,7 +654,7 @@ mod tests {
         let dir = TempDir::new("concurrent");
         let (mut w1, h1) = create(dir.path(), "same.txt", 1).await.unwrap();
         let (mut w2, h2) = create(dir.path(), "same.txt", 1).await.unwrap();
-        assert_ne!(h1.temp_path(), h2.temp_path(), "temp paths must differ");
+        assert_ne!(h1.temp, h2.temp, "temp paths must differ");
         w1.write_all(b"1").await.unwrap();
         w2.write_all(b"2").await.unwrap();
         drop(w1);
