@@ -32,14 +32,8 @@ pub fn generate_token() -> Result<([u8; TOKEN_LEN], String), TokenError> {
 /// Decode a base32 token (with or without hyphens, any case) into its 32 raw
 /// bytes. Matches the Go reference: strip `-`, upper-case, decode.
 pub fn decode_token(encoded: &str) -> Result<[u8; TOKEN_LEN], TokenError> {
-    let cleaned: String = encoded
-        .bytes()
-        .filter(|b| *b != b'-')
-        .map(|b| b.to_ascii_uppercase())
-        .map(char::from)
-        .collect();
     let bytes = BASE32_NOPAD
-        .decode(cleaned.as_bytes())
+        .decode(normalize(encoded).as_bytes())
         .map_err(|_| TokenError::BadEncoding)?;
     if bytes.len() != TOKEN_LEN {
         return Err(TokenError::BadLength(bytes.len()));
@@ -52,24 +46,22 @@ pub fn decode_token(encoded: &str) -> Result<[u8; TOKEN_LEN], TokenError> {
 /// Group a base32 token into 5-character chunks joined by hyphens for
 /// human-readable display. Idempotent — accepts already-formatted input.
 pub fn format_token_for_display(encoded: &str) -> String {
-    let cleaned: String = encoded
+    normalize(encoded)
+        .as_bytes()
+        .chunks(5)
+        // `chunk` is always ASCII base32 alphabet, so the conversion never fails.
+        .map(|chunk| std::str::from_utf8(chunk).expect("base32 alphabet is ASCII"))
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Strip hyphens and upper-case: the form both decoding and display start from.
+fn normalize(encoded: &str) -> String {
+    encoded
         .bytes()
         .filter(|b| *b != b'-')
-        .map(|b| b.to_ascii_uppercase())
-        .map(char::from)
-        .collect();
-    if cleaned.len() <= 5 {
-        return cleaned;
-    }
-    let mut out = String::with_capacity(cleaned.len() + cleaned.len() / 5);
-    for (i, chunk) in cleaned.as_bytes().chunks(5).enumerate() {
-        if i > 0 {
-            out.push('-');
-        }
-        // `chunk` is always ASCII base32 alphabet, so the conversion never fails.
-        out.push_str(std::str::from_utf8(chunk).expect("base32 alphabet is ASCII"));
-    }
-    out
+        .map(|b| char::from(b.to_ascii_uppercase()))
+        .collect()
 }
 
 #[cfg(test)]

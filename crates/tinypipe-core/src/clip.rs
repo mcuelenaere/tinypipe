@@ -26,8 +26,8 @@ use tokio::io::AsyncWriteExt;
 use tracing::{debug, trace, warn};
 
 use tinypipe_protocol::v1::{
-    envelope, stream_close, stream_open, ClipboardOffer, Compression, Envelope, Payload,
-    Representation as WireRep, StreamClose, StreamOpen,
+    envelope, stream_open, ClipboardOffer, Compression, Envelope, Payload,
+    Representation as WireRep, StreamOpen,
 };
 use tinypipe_protocol::{bare_mime, codec, is_async_clipboard_mime};
 
@@ -37,8 +37,8 @@ use crate::clipboard::{
 };
 use crate::files;
 use crate::stream::{
-    compress_oneshot, decompress_oneshot, ItemMeta, PullDest, PullReq, PullSource, Source,
-    MAX_INBOUND_MEM_BYTES,
+    compress_oneshot, decompress_oneshot, stream_unavailable, ItemMeta, PullDest, PullReq,
+    PullSource, Source, MAX_INBOUND_MEM_BYTES,
 };
 use crate::transport::PeerCapabilities;
 
@@ -760,13 +760,6 @@ async fn write_inline_file(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<P
     // Close before renaming (required on Windows).
     drop(writer);
     handle.commit().await.map_err(io::Error::other)
-}
-
-fn stream_unavailable(stream_id: u32) -> Envelope {
-    codec::envelope_with(envelope::Message::StreamClose(StreamClose {
-        stream_id,
-        status: stream_close::Status::StreamStatusUnavailable as i32,
-    }))
 }
 
 /// Pick the best mutually-supported codec for a representation, or NONE.

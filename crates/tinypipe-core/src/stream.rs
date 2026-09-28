@@ -833,6 +833,11 @@ fn close(stream_id: u32, status: stream_close::Status) -> Envelope {
     }))
 }
 
+/// Sender → receiver: the pulled representation isn't (or is no longer) on offer.
+pub(crate) fn stream_unavailable(stream_id: u32) -> Envelope {
+    close(stream_id, stream_close::Status::StreamStatusUnavailable)
+}
+
 /// Receiver → sender: abort a stream we opened (cap exceeded, decode error).
 fn stream_cancel(stream_id: u32) -> Envelope {
     codec::envelope_with(envelope::Message::StreamCancel(StreamCancel { stream_id }))
