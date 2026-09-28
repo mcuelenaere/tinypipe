@@ -112,7 +112,7 @@ impl ksni::Tray for TinypipeTray {
 
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
-            title: status_tip(&self.state),
+            title: format!("tinypipe — {}", self.state.label()),
             ..Default::default()
         }
     }
@@ -308,20 +308,6 @@ fn human_bytes(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
-}
-
-fn status_label(kind: &AgentStateKind) -> &'static str {
-    match kind {
-        AgentStateKind::Absent => "KVM device not detected",
-        AgentStateKind::Pairing => "Waiting for pairing",
-        AgentStateKind::Connecting => "Connecting…",
-        AgentStateKind::Authenticated => "Connected",
-        AgentStateKind::Transient => "Reconnecting…",
-    }
-}
-
-fn status_tip(kind: &AgentStateKind) -> String {
-    format!("tinypipe — {}", status_label(kind))
 }
 
 /// Decode the 64×64 tray icon baked in at compile time. The PNG is generated

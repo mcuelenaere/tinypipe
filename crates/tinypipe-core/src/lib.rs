@@ -25,7 +25,7 @@ pub mod secrets;
 pub mod stream;
 pub mod transport;
 
-pub use agent::{Agent, AgentError, AgentStateKind, AgentStateView};
+pub use agent::{init_tracing, Agent, AgentError, AgentStateKind, AgentStateView};
 pub use clip::ClipDriver;
 pub use clipboard::{
     ClipboardBridge, ClipboardError, ClipboardSink, Representation, WatcherHandle, MIME_IMAGE_PNG,

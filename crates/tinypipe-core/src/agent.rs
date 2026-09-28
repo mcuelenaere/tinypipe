@@ -98,6 +98,19 @@ pub enum AgentStateKind {
     Transient,
 }
 
+impl AgentStateKind {
+    /// Human-readable status line, as the tray and settings windows show it.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Absent => "KVM device not detected",
+            Self::Pairing => "Waiting for pairing",
+            Self::Connecting => "Connecting…",
+            Self::Authenticated => "Connected",
+            Self::Transient => "Reconnecting…",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AgentStateView {
     pub kind: AgentStateKind,
@@ -307,7 +320,7 @@ impl Agent {
         token_store: Box<dyn TokenStore + Send + Sync>,
         beacon_rx: Option<mpsc::Receiver<Candidate>>,
     ) -> Self {
-        init_default_tracing();
+        init_tracing("tinypipe_core=info");
 
         let token_store: Arc<dyn TokenStore + Send + Sync> = Arc::from(token_store);
         let hub = StateHub::new();
@@ -546,12 +559,13 @@ impl Drop for Agent {
     }
 }
 
-/// Idempotent: best-effort install a `tracing-subscriber` writing to stderr
-/// at `info` by default, overridable via `RUST_LOG`.
-fn init_default_tracing() {
+/// Idempotent: best-effort install a `tracing-subscriber` writing to stderr,
+/// filtered by `RUST_LOG` or else `default_filter`. The first call wins, so a
+/// binary that calls this before [`Agent::start`] picks its own default.
+pub fn init_tracing(default_filter: &str) {
     use tracing_subscriber::EnvFilter;
     let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("tinypipe_core=info"));
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)

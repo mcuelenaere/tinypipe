@@ -12,7 +12,7 @@ use native_windows_gui as nwg;
 use nwg::NativeUi;
 use tracing::warn;
 
-use tinypipe_core::{Agent, AgentStateKind, AgentStateView};
+use tinypipe_core::{Agent, AgentStateKind};
 
 #[derive(Default, NwgUi)]
 pub struct SettingsUi {
@@ -87,7 +87,7 @@ impl SettingsUi {
         let state = agent.state();
 
         self.state_label
-            .set_text(&format!("State: {}", state_label(&state)));
+            .set_text(&format!("State: {}", state.kind.label()));
         if state.device_serial.is_empty() {
             self.device_label.set_text("Device serial: —");
         } else {
@@ -142,16 +142,6 @@ impl SettingsUi {
 
     fn on_close(&self) {
         self.window.set_visible(false);
-    }
-}
-
-fn state_label(state: &AgentStateView) -> &'static str {
-    match state.kind {
-        AgentStateKind::Absent => "KVM device not detected",
-        AgentStateKind::Pairing => "Waiting for pairing",
-        AgentStateKind::Connecting => "Connecting…",
-        AgentStateKind::Authenticated => "Connected",
-        AgentStateKind::Transient => "Reconnecting…",
     }
 }
 
