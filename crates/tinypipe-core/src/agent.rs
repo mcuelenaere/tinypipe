@@ -60,9 +60,7 @@ use crate::clipboard::ClipboardBridge;
 use crate::discovery::Candidate;
 use crate::drag::{ActiveDrag, DragDriver, DragEndOutcome, DragError, PendingDrop};
 use crate::progress::{StreamProgress, Transfers};
-use crate::secrets::{
-    KeyringStore, TokenStore, TokenStoreError, DEFAULT_SERVICE, PENDING_SERIAL_PLACEHOLDER,
-};
+use crate::secrets::{KeyringStore, TokenStore, TokenStoreError, PENDING_SERIAL_PLACEHOLDER};
 use crate::stream::{Completed, PullReq, StreamEngine};
 use crate::transport::{self, ConnSink, Connection, TransportError};
 
@@ -85,9 +83,10 @@ pub enum AgentError {
 }
 
 /// UI-facing connection state. Same variants the platform UIs already render.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum AgentStateKind {
     /// No KVM device detected on USB.
+    #[default]
     Absent,
     /// KVM device detected but no pairing token stored.
     Pairing,
@@ -99,7 +98,7 @@ pub enum AgentStateKind {
     Transient,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AgentStateView {
     pub kind: AgentStateKind,
     /// Discovered device id, if any. Stable across reboots; used as the
@@ -121,18 +120,6 @@ pub struct AgentStateView {
     /// [`Agent::fulfill_drag_file`] as the receiving app asks for it. Platforms
     /// without a proxy ignore it and keep using the folder flow above.
     pub active_drags: Vec<ActiveDrag>,
-}
-
-impl Default for AgentStateView {
-    fn default() -> Self {
-        Self {
-            kind: AgentStateKind::Absent,
-            device_serial: String::new(),
-            last_message: None,
-            pending_destination: None,
-            active_drags: Vec::new(),
-        }
-    }
 }
 
 // ─── StateHub ──────────────────────────────────────────────────────────────
@@ -306,7 +293,7 @@ impl Agent {
     /// (Swift `NWBrowser` on macOS, Rust `mdns-sd` on Linux, WinRT on
     /// Windows) push candidates into the agent via their own routes.
     pub fn start() -> Self {
-        Self::start_with(Box::new(KeyringStore::with_service(DEFAULT_SERVICE)), None)
+        Self::start_with(Box::new(KeyringStore::new()), None)
     }
 
     /// Like [`Agent::start`] but with caller-provided token store and
@@ -546,14 +533,6 @@ impl Agent {
 
     pub fn is_autostart_enabled(&self) -> Result<bool, AgentError> {
         Ok(autostart::is_enabled()?)
-    }
-
-    /// Signal shutdown and detach. Idempotent. The tokio runtime drains on
-    /// `Drop` of `AgentInner` (which we hold the last Arc of after this).
-    pub fn shutdown(self) {
-        self.inner.shutdown_flag.store(true, Ordering::SeqCst);
-        let _ = self.inner.cmd_tx.send(AgentCommand::Shutdown);
-        self.inner.hub.close();
     }
 }
 

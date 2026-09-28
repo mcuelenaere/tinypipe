@@ -65,8 +65,6 @@ pub const MIME_OCTET_STREAM: &str = "application/octet-stream";
 pub enum ClipboardError {
     #[error("clipboard-rs: {0}")]
     Backend(String),
-    #[error("unsupported clipboard MIME: {0}")]
-    UnsupportedMime(String),
 }
 
 impl From<Box<dyn std::error::Error + Send + Sync>> for ClipboardError {

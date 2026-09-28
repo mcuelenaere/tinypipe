@@ -118,7 +118,6 @@ mod ffi {
         #[swift_bridge(swift_name = "wakeStateWaiters")]
         fn wake_state_waiters(&self);
 
-        fn shutdown(self);
     }
 }
 
@@ -132,7 +131,7 @@ mod ffi {
 /// pulling from. Capacity 32 — plenty for typical discovery rates; we
 /// drop on overflow rather than block Swift's discovery queue.
 pub struct AgentHandle {
-    inner: Option<Agent>,
+    inner: Agent,
     candidate_tx: mpsc::Sender<Candidate>,
 }
 
@@ -153,19 +152,13 @@ impl AgentHandle {
         let (tx, rx) = mpsc::channel::<Candidate>(32);
         let store = Box::new(KeyringStore::new());
         AgentHandle {
-            inner: Some(Agent::start_with(store, Some(rx))),
+            inner: Agent::start_with(store, Some(rx)),
             candidate_tx: tx,
         }
     }
 
     fn with_state<R>(&self, f: impl FnOnce(&AgentStateView) -> R) -> R {
-        // `inner` is only `None` after `shutdown(self)` consumes the handle,
-        // so any in-flight method call sees `Some`.
-        f(&self
-            .inner
-            .as_ref()
-            .expect("AgentHandle used after shutdown")
-            .state())
+        f(&self.inner.state())
     }
 
     pub fn state_kind(&self) -> String {
@@ -181,32 +174,28 @@ impl AgentHandle {
     }
 
     pub fn submit_token(&self, base32: &str) -> String {
-        match self.inner.as_ref().unwrap().submit_token(base32) {
+        match self.inner.submit_token(base32) {
             Ok(()) => String::new(),
             Err(e) => format!("{e}"),
         }
     }
 
     pub fn forget_token(&self) -> String {
-        match self.inner.as_ref().unwrap().forget_token() {
+        match self.inner.forget_token() {
             Ok(()) => String::new(),
             Err(e) => format!("{e}"),
         }
     }
 
     pub fn set_autostart(&self, enabled: bool) -> String {
-        match self.inner.as_ref().unwrap().set_autostart(enabled) {
+        match self.inner.set_autostart(enabled) {
             Ok(()) => String::new(),
             Err(e) => format!("{e}"),
         }
     }
 
     pub fn is_autostart_enabled(&self) -> bool {
-        self.inner
-            .as_ref()
-            .unwrap()
-            .is_autostart_enabled()
-            .unwrap_or(false)
+        self.inner.is_autostart_enabled().unwrap_or(false)
     }
 
     // ─── Dropped-file destinations ──────────────────────────────────────────
@@ -242,12 +231,7 @@ impl AgentHandle {
     /// Answer the prompt: land drop `drag_id`'s files in `dir`, which must
     /// already exist. Empty string on success, else the error.
     pub fn set_file_destination(&self, drag_id: u32, dir: &str) -> String {
-        match self
-            .inner
-            .as_ref()
-            .unwrap()
-            .set_file_destination(drag_id, PathBuf::from(dir))
-        {
+        match self.inner.set_file_destination(drag_id, PathBuf::from(dir)) {
             Ok(()) => String::new(),
             Err(e) => format!("{e}"),
         }
@@ -255,7 +239,7 @@ impl AgentHandle {
 
     /// Decline drop `drag_id`; nothing is transferred.
     pub fn reject_drag(&self, drag_id: u32) -> String {
-        match self.inner.as_ref().unwrap().reject_drag(drag_id) {
+        match self.inner.reject_drag(drag_id) {
             Ok(()) => String::new(),
             Err(e) => format!("{e}"),
         }
@@ -273,7 +257,7 @@ impl AgentHandle {
     /// the `waitForState` push channel (see `tinypipe_core::progress`).
     pub fn transfers_tsv(&self) -> String {
         let mut out = String::new();
-        for t in self.inner.as_ref().unwrap().transfers() {
+        for t in self.inner.transfers() {
             out.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\n",
                 t.stream_id,
@@ -345,7 +329,7 @@ impl AgentHandle {
     /// until the next mutation; pair it with an initial snapshot so the
     /// observer can't miss an update that fires between read + park.
     pub fn state_version(&self) -> u64 {
-        self.inner.as_ref().unwrap().state_version()
+        self.inner.state_version()
     }
 
     /// Block the calling thread until the agent state version exceeds
@@ -356,20 +340,14 @@ impl AgentHandle {
     /// caller hops to the main actor and re-reads `state_kind` etc. on each
     /// wakeup.
     pub fn wait_for_state(&self, last_version: u64) -> u64 {
-        self.inner.as_ref().unwrap().wait_for_state(last_version)
+        self.inner.wait_for_state(last_version)
     }
 
     /// Unblock every thread currently parked in `wait_for_state` so they
     /// can release their handles. Called from Swift's `AgentObservable`
-    /// deinit before `shutdown`.
+    /// deinit, before the handle is released.
     pub fn wake_state_waiters(&self) {
-        self.inner.as_ref().unwrap().wake_state_waiters();
-    }
-
-    pub fn shutdown(mut self) {
-        if let Some(inner) = self.inner.take() {
-            inner.shutdown();
-        }
+        self.inner.wake_state_waiters();
     }
 }
 

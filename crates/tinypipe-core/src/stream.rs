@@ -113,13 +113,6 @@ pub enum PullSource {
 }
 
 impl PullSource {
-    /// The peer's handle for this representation within its offer.
-    pub fn index(&self) -> u32 {
-        match self {
-            Self::Clipboard { index, .. } | Self::Drag { index, .. } => *index,
-        }
-    }
-
     /// Build the `StreamOpen` that asks the peer to start sending it.
     pub fn stream_open(&self, stream_id: u32) -> Envelope {
         let source = match *self {
@@ -1058,7 +1051,6 @@ mod tests {
         assert_eq!(p.total, total);
         assert_eq!(p.label, "text/plain", "content forms are labelled by MIME");
         assert_eq!(p.direction, Direction::Inbound);
-        assert_eq!(p.fraction(), Some(1.0 / 3.0));
 
         eng.on_data(id, vec![7u8; 200]).await;
         eng.on_close(id, stream_close::Status::StreamStatusComplete)

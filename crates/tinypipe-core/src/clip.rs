@@ -174,10 +174,6 @@ impl ClipDriver {
         self.inbound_streams.clear();
     }
 
-    pub fn peer_connected(&self) -> bool {
-        self.peer.is_some()
-    }
-
     fn peer_supports_clipboard(&self) -> bool {
         self.peer
             .as_ref()
@@ -1053,7 +1049,10 @@ mod tests {
             ))
             .await;
         assert_eq!(reqs.len(), 1, "the streamed flavor is a pull request");
-        assert_eq!(reqs[0].source.index(), 1);
+        assert!(matches!(
+            reqs[0].source,
+            PullSource::Clipboard { index: 1, .. }
+        ));
         assert!(
             sink.writes().is_empty(),
             "no write while a flavor is pending"

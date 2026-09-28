@@ -776,8 +776,8 @@ mod tests {
             assert!(matches!(req.source, PullSource::Drag { drag_id: 3, .. }));
         }
         // The peer's own indices are echoed back, not our slot numbers.
-        assert_eq!(reqs[0].source.index(), 5);
-        assert_eq!(reqs[1].source.index(), 9);
+        assert!(matches!(reqs[0].source, PullSource::Drag { index: 5, .. }));
+        assert!(matches!(reqs[1].source, PullSource::Drag { index: 9, .. }));
         // Answered, so it is no longer waiting.
         assert!(d.pending_drop().is_none());
     }
