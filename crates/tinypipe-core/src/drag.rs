@@ -54,14 +54,12 @@ use std::path::PathBuf;
 use thiserror::Error;
 use tracing::{debug, info, trace, warn};
 
-use tinypipe_protocol::codec;
 use tinypipe_protocol::v1::{
-    drag_end, stream_close, stream_open, Compression, DragEnd, DragOffer, Envelope, Feature,
-    StreamClose, StreamOpen,
+    drag_end, stream_open, Compression, DragEnd, DragOffer, Envelope, Feature, StreamOpen,
 };
 
 use crate::files;
-use crate::stream::{ItemMeta, PullDest, PullReq, PullSource};
+use crate::stream::{stream_unavailable, ItemMeta, PullDest, PullReq, PullSource};
 use crate::transport::PeerCapabilities;
 
 /// Most drops that may sit waiting for a destination at once. A peer that opens
@@ -565,12 +563,7 @@ impl DragDriver {
                 "peer pulled from a drag we never announced"
             );
         }
-        codec::envelope_with(tinypipe_protocol::v1::envelope::Message::StreamClose(
-            StreamClose {
-                stream_id: open.stream_id,
-                status: stream_close::Status::StreamStatusUnavailable as i32,
-            },
-        ))
+        stream_unavailable(open.stream_id)
     }
 
     /// Book a resolved stream against its drag and, once every file has
@@ -665,7 +658,7 @@ fn pending_drop_for(drag_id: u32, state: &DragState) -> PendingDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tinypipe_protocol::v1::{Payload, Representation as WireRep};
+    use tinypipe_protocol::v1::{stream_close, Payload, Representation as WireRep};
 
     fn file_rep(index: u32, name: &str, size: u64) -> WireRep {
         WireRep {

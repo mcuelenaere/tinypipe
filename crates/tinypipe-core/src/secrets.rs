@@ -25,7 +25,7 @@ use data_encoding::BASE32_NOPAD;
 use keyring_core::CredentialStore;
 use thiserror::Error;
 
-use tinypipe_protocol::TOKEN_LEN;
+use tinypipe_protocol::{decode_token, TokenError, TOKEN_LEN};
 
 /// Default keychain service identifier. Bundled apps may want to override
 /// (e.g. `dev.tinypipe.token` for an unsigned dev build vs. the signed prod
@@ -48,11 +48,8 @@ pub enum TokenStoreError {
     #[error("no token stored for device {0:?}")]
     NotFound(String),
 
-    #[error("stored token is not valid base32 ({0})")]
-    BadEncoding(&'static str),
-
-    #[error("stored token decoded to {got} bytes; expected {TOKEN_LEN}")]
-    BadLength { got: usize },
+    #[error("stored token is invalid: {0}")]
+    BadToken(#[from] TokenError),
 }
 
 /// Persistent token storage keyed by device serial.
@@ -139,15 +136,7 @@ impl TokenStore for KeyringStore {
             }
             Err(e) => return Err(TokenStoreError::Backend(e)),
         };
-        let bytes = BASE32_NOPAD
-            .decode(base32.trim().as_bytes())
-            .map_err(|_| TokenStoreError::BadEncoding("base32 decode failed"))?;
-        if bytes.len() != TOKEN_LEN {
-            return Err(TokenStoreError::BadLength { got: bytes.len() });
-        }
-        let mut out = [0u8; TOKEN_LEN];
-        out.copy_from_slice(&bytes);
-        Ok(out)
+        Ok(decode_token(base32.trim())?)
     }
 
     fn store(&self, device_serial: &str, token: &[u8; TOKEN_LEN]) -> Result<(), TokenStoreError> {
