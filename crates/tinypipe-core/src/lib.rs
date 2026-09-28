@@ -32,10 +32,10 @@ pub use clipboard::{
     MIME_TEXT_HTML, MIME_TEXT_PLAIN, MIME_URI_LIST,
 };
 pub use discovery::{is_usb_link_local, Candidate};
-pub use drag::{ActiveDrag, ActiveDragFile, DragDriver, DragError, PendingDrop};
+pub use drag::{DragDriver, DragError, PendingDrop};
 pub use files::{sanitize_file_name, FileError};
 pub use progress::{Direction, StreamProgress, Transfers};
 pub use secrets::{KeyringStore, TokenStore, TokenStoreError};
 pub use stream::{
-    Completed, ItemMeta, PullDest, PullReq, PullSource, Sink, Source, StreamEngine, StreamError,
+    Completed, ItemMeta, PullReq, PullSource, Sink, Source, StreamEngine, StreamError,
 };

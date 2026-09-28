@@ -201,34 +201,11 @@ impl AsyncWrite for FileWriter {
 /// [`commit`](Self::commit)s it into place or the handle is dropped, which
 /// unlinks it — so a failed, cancelled, or aborted transfer leaves nothing
 /// behind and never publishes a partial file under the real name.
-/// Where a received file ends up once it is complete.
-#[derive(Debug)]
-enum Destination {
-    /// Claim a free name for the peer's `file_name` inside this directory —
-    /// the peer named the file, so collisions get a suffix and nothing is
-    /// overwritten.
-    Claim { dir: PathBuf, name: String },
-    /// Write exactly here. The path came from the *local* OS (a drag promise's
-    /// destination), which already picked a free name, so we neither rename nor
-    /// suffix — the receiving app is waiting for a file at this precise path.
-    Exact(PathBuf),
-}
-
-impl Destination {
-    /// Directory the temp file must live in, so the finishing move is a rename
-    /// on one filesystem rather than a copy across two.
-    fn dir(&self) -> &Path {
-        match self {
-            Self::Claim { dir, .. } => dir,
-            Self::Exact(path) => path.parent().unwrap_or(Path::new(".")),
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct FileHandle {
     temp: PathBuf,
-    dest: Destination,
+    dir: PathBuf,
+    name: String,
     written: Arc<AtomicU64>,
     committed: bool,
 }
@@ -251,11 +228,7 @@ impl FileHandle {
     /// The caller MUST drop the writer (and anything wrapping it) first: the
     /// rename needs the file closed on Windows.
     pub async fn commit(mut self) -> Result<PathBuf, FileError> {
-        let dest = match &self.dest {
-            Destination::Claim { .. } => self.claim_dest().await?,
-            // The OS already chose (and reserved) this name.
-            Destination::Exact(path) => path.clone(),
-        };
+        let dest = self.claim_dest().await?;
         // Replaces the empty placeholder `claim_dest` just created (both
         // `std::fs::rename` and tokio's wrapper replace an existing file on
         // Unix and Windows alike).
@@ -274,11 +247,8 @@ impl FileHandle {
     /// overwritten — `create_new` is atomic. Collisions fall through to
     /// ` (2)`, ` (3)`, ….
     async fn claim_dest(&self) -> Result<PathBuf, FileError> {
-        let Destination::Claim { dir, name } = &self.dest else {
-            unreachable!("claim_dest is only called for a Claim destination");
-        };
         for attempt in 0..=MAX_COLLISION_TRIES {
-            let candidate = dir.join(collision_name(name, attempt));
+            let candidate = self.dir.join(collision_name(&self.name, attempt));
             match tokio::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -292,10 +262,7 @@ impl FileHandle {
                 Err(e) => return Err(e.into()),
             }
         }
-        Err(FileError::NameTaken(match &self.dest {
-            Destination::Claim { name, .. } => name.clone(),
-            Destination::Exact(path) => path.display().to_string(),
-        }))
+        Err(FileError::NameTaken(self.name.clone()))
     }
 }
 
@@ -347,47 +314,13 @@ pub async fn create(
     declared_size: u64,
 ) -> Result<(FileWriter, FileHandle), FileError> {
     let name = sanitize_file_name(raw_name)?;
-    tokio::fs::create_dir_all(dir).await?;
-    open_temp(
-        Destination::Claim {
-            dir: dir.to_path_buf(),
-            name,
-        },
-        declared_size,
-    )
-    .await
-}
-
-/// Prepare to receive one file at an exact path.
-///
-/// For a destination the *local* OS chose — a drag promise hands us the URL the
-/// receiving app expects the file at — rather than a peer-supplied name inside a
-/// directory we picked. So there is no name to sanitize (nothing from the peer
-/// reaches this path) and no collision suffixing (the app already resolved the
-/// name and is waiting for that exact one). Everything else is identical: the
-/// size ceiling, the free-space preflight, the temp file, and the atomic move.
-pub async fn create_at(
-    path: &Path,
-    declared_size: u64,
-) -> Result<(FileWriter, FileHandle), FileError> {
-    let parent = path.parent().unwrap_or(Path::new("."));
-    tokio::fs::create_dir_all(parent).await?;
-    open_temp(Destination::Exact(path.to_path_buf()), declared_size).await
-}
-
-/// Shared tail of [`create`] / [`create_at`]: check the size, preflight space,
-/// and open the hidden temp file next to where the bytes will land.
-async fn open_temp(
-    dest: Destination,
-    declared_size: u64,
-) -> Result<(FileWriter, FileHandle), FileError> {
     if declared_size > MAX_FILE_BYTES {
         return Err(FileError::TooLarge {
             size: declared_size,
         });
     }
-    let dir = dest.dir().to_path_buf();
-    preflight_space(&dir, declared_size)?;
+    tokio::fs::create_dir_all(dir).await?;
+    preflight_space(dir, declared_size)?;
 
     // Unique per process and per transfer, so two concurrent files with the
     // same destination name don't share a temp path.
@@ -400,7 +333,7 @@ async fn open_temp(
         .await?;
 
     let written = Arc::new(AtomicU64::new(0));
-    trace!(temp = %temp.display(), ?dest, declared_size, "receiving file");
+    trace!(temp = %temp.display(), name = %name, declared_size, "receiving file");
     Ok((
         FileWriter {
             file,
@@ -409,7 +342,8 @@ async fn open_temp(
         },
         FileHandle {
             temp,
-            dest,
+            dir: dir.to_path_buf(),
+            name,
             written,
             committed: false,
         },

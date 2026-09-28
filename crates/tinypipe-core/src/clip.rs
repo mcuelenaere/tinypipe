@@ -37,7 +37,7 @@ use crate::clipboard::{
 };
 use crate::files;
 use crate::stream::{
-    compress_oneshot, decompress_oneshot, ItemMeta, PullDest, PullReq, PullSource, Source,
+    compress_oneshot, decompress_oneshot, ItemMeta, PullReq, PullSource, Source,
     MAX_INBOUND_MEM_BYTES,
 };
 use crate::transport::PeerCapabilities;
@@ -540,10 +540,7 @@ impl ClipDriver {
                             // keeps what we announce and what we write identical.
                             file_name,
                         },
-                        dest: match &dest_dir {
-                            Some(dir) => PullDest::Dir(dir.clone()),
-                            None => PullDest::Mem,
-                        },
+                        dest_dir,
                     });
                 }
             }
@@ -1370,9 +1367,7 @@ mod tests {
         assert_eq!(reqs.len(), 1, "the file is a pull request");
         let req = &reqs[0];
         assert_eq!(req.meta.file_name.as_deref(), Some("received.bin"));
-        let PullDest::Dir(dir) = req.dest.clone() else {
-            panic!("a file pull lands in a directory")
-        };
+        let dir = req.dest_dir.clone().expect("a destination directory");
 
         // Mirror the session loop: the engine commits the file, then reports it.
         let stream_id = 3;
@@ -1436,9 +1431,7 @@ mod tests {
         assert_eq!(reqs.len(), 1, "only the file needs pulling");
         assert!(sink.writes().is_empty(), "nothing applied while pending");
 
-        let PullDest::Dir(dir) = reqs[0].dest.clone() else {
-            panic!("a file pull lands in a directory")
-        };
+        let dir = reqs[0].dest_dir.clone().unwrap();
         let stream_id = 11;
         let _ = driver.stream_open_for(&reqs[0], stream_id);
         tokio::fs::create_dir_all(&dir).await.unwrap();

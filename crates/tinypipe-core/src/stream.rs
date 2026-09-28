@@ -153,27 +153,17 @@ pub struct PullReq {
     pub compression: Compression,
     pub size: u64,
     pub meta: ItemMeta,
-    pub dest: PullDest,
-}
-
-/// Where a pulled representation should land.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PullDest {
-    /// A content form, collected in memory (the clipboard path).
-    Mem,
-    /// A file, landing in this directory under the offer's `file_name`.
-    Dir(PathBuf),
-    /// A file, landing at exactly this path because the local OS chose it.
-    Exact(PathBuf),
+    /// `Some` ⇒ a file, whose bytes go to disk under this directory (the session
+    /// builds a [`Sink::File`]); `None` ⇒ a content form collected in memory.
+    pub dest_dir: Option<PathBuf>,
 }
 
 impl PullReq {
     /// The sink this pull's bytes belong in.
     pub fn sink(&self) -> Sink {
-        match &self.dest {
-            PullDest::Mem => Sink::Mem,
-            PullDest::Dir(dir) => Sink::File { dir: dir.clone() },
-            PullDest::Exact(path) => Sink::FileAt { path: path.clone() },
+        match &self.dest_dir {
+            Some(dir) => Sink::File { dir: dir.clone() },
+            None => Sink::Mem,
         }
     }
 }
@@ -192,12 +182,6 @@ pub enum Sink {
     /// temp file that is renamed into place only once complete.
     File {
         dir: PathBuf,
-    },
-    /// Write to exactly this path. Used when the *local* OS picked the
-    /// destination — a drag promise names the file the receiving app is waiting
-    /// for — so the peer's `file_name` doesn't choose where anything lands.
-    FileAt {
-        path: PathBuf,
     },
 }
 
@@ -626,12 +610,6 @@ async fn open_landing(meta: &ItemMeta, sink: Sink, size: u64) -> io::Result<(Box
             // No RAM clamp: a file is bounded by the per-file ceiling and the
             // destination's free space, both enforced by `files::create`.
             let (writer, handle) = files::create(&dir, name, size)
-                .await
-                .map_err(io::Error::other)?;
-            Ok((Box::new(writer), Landing::File(handle)))
-        }
-        Sink::FileAt { path } => {
-            let (writer, handle) = files::create_at(&path, size)
                 .await
                 .map_err(io::Error::other)?;
             Ok((Box::new(writer), Landing::File(handle)))
@@ -1241,80 +1219,6 @@ mod tests {
                 "{c:?} file round-trip mismatch"
             );
         }
-    }
-
-    /// The promise path: bytes land at exactly the path the local OS named, with
-    /// no renaming and no collision suffix — the receiving app is waiting for a
-    /// file at precisely that path.
-    #[tokio::test]
-    async fn exact_path_sink_lands_where_the_os_asked() {
-        let dst = TempDir::new("exact");
-        // Deliberately unlike the offered file_name: the OS chose this.
-        let target = dst.path().join("chosen-by-finder.bin");
-        let body: Vec<u8> = (0..120_000u32).map(|i| (i % 97) as u8).collect();
-
-        let (s_out_tx, mut s_out_rx) = mpsc::channel::<Envelope>(8);
-        let (s_done_tx, _s) = mpsc::channel::<Completed>(1);
-        let mut sender = StreamEngine::new(s_out_tx, s_done_tx, Arc::new(Transfers::new()));
-        let (r_out_tx, _r) = mpsc::channel::<Envelope>(8);
-        let (r_done_tx, mut r_done_rx) = mpsc::channel::<Completed>(1);
-        let mut receiver = StreamEngine::new(r_out_tx, r_done_tx, Arc::new(Transfers::new()));
-
-        let id = receiver.open_inbound(
-            Compression::Zstd,
-            body.len() as u64,
-            file_meta("offered-name.bin"),
-            Sink::FileAt {
-                path: target.clone(),
-            },
-        );
-        sender.start_outbound(
-            id,
-            Source::Mem(body.clone()),
-            Compression::Zstd,
-            "offered-name.bin".into(),
-        );
-        pump(&mut s_out_rx, &mut receiver).await;
-
-        let done = r_done_rx.recv().await.expect("a terminal report");
-        assert!(done.success);
-        assert_eq!(done.path.as_ref(), Some(&target), "landed at the OS's path");
-        assert_eq!(tokio::fs::read(&target).await.unwrap(), body);
-        // The offered name must not appear — only the path we were told.
-        assert!(!dst.path().join("offered-name.bin").exists());
-    }
-
-    /// A promise transfer that fails publishes nothing at the OS's path, so the
-    /// receiving app never sees a truncated file it believes is complete.
-    #[tokio::test]
-    async fn failed_exact_path_transfer_publishes_nothing() {
-        use std::time::Duration;
-        let dst = TempDir::new("exact-fail");
-        let target = dst.path().join("never.bin");
-        let (out_tx, _out_rx) = mpsc::channel::<Envelope>(8);
-        let (done_tx, mut done_rx) = mpsc::channel::<Completed>(1);
-        let mut eng = StreamEngine::new(out_tx, done_tx, Arc::new(Transfers::new()));
-
-        let id = eng.open_inbound(
-            Compression::None,
-            500, // declared
-            file_meta("never.bin"),
-            Sink::FileAt {
-                path: target.clone(),
-            },
-        );
-        eng.on_data(id, vec![1u8; 100]).await; // short
-        eng.on_close(id, stream_close::Status::StreamStatusComplete)
-            .await;
-
-        let done = tokio::time::timeout(Duration::from_secs(1), done_rx.recv())
-            .await
-            .expect("a report")
-            .expect("a Completed");
-        assert!(!done.success);
-        assert!(!target.exists(), "no partial file at the promised path");
-        let mut entries = tokio::fs::read_dir(dst.path()).await.unwrap();
-        assert!(entries.next_entry().await.unwrap().is_none(), "no debris");
     }
 
     /// A peer-supplied name that escapes the destination is refused before any

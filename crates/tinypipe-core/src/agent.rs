@@ -39,7 +39,6 @@
 //! [`Agent::state_version`] / [`Agent::wake_state_waiters`] trio for
 //! push-driven UIs.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -58,7 +57,7 @@ use crate::autostart;
 use crate::clip::{ClipDriver, StreamOpenOutcome};
 use crate::clipboard::ClipboardBridge;
 use crate::discovery::Candidate;
-use crate::drag::{ActiveDrag, DragDriver, DragEndOutcome, DragError, PendingDrop};
+use crate::drag::{DragDriver, DragEndOutcome, DragError, PendingDrop};
 use crate::progress::{StreamProgress, Transfers};
 use crate::secrets::{
     KeyringStore, TokenStore, TokenStoreError, DEFAULT_SERVICE, PENDING_SERIAL_PLACEHOLDER,
@@ -80,8 +79,6 @@ pub enum AgentError {
     Drag(#[from] DragError),
     #[error("no session is connected")]
     NoSession,
-    #[error("the transfer did not complete")]
-    TransferFailed,
 }
 
 /// UI-facing connection state. Same variants the platform UIs already render.
@@ -114,13 +111,6 @@ pub struct AgentStateView {
     /// layer watches this the same way it watches `Pairing`, and answers with
     /// [`Agent::set_file_destination`] or [`Agent::reject_drag`].
     pub pending_destination: Option<PendingDrop>,
-    /// Drags the peer is holding over this machine right now.
-    ///
-    /// A platform with a drag proxy (macOS) watches this and raises a native OS
-    /// drag while the operator is still dragging, then fulfils each file with
-    /// [`Agent::fulfill_drag_file`] as the receiving app asks for it. Platforms
-    /// without a proxy ignore it and keep using the folder flow above.
-    pub active_drags: Vec<ActiveDrag>,
 }
 
 impl Default for AgentStateView {
@@ -130,7 +120,6 @@ impl Default for AgentStateView {
             device_serial: String::new(),
             last_message: None,
             pending_destination: None,
-            active_drags: Vec::new(),
         }
     }
 }
@@ -258,23 +247,6 @@ enum AgentCommand {
     /// Abort one in-flight transfer (a user-visible cancel).
     CancelStream {
         stream_id: u32,
-    },
-    /// A platform drag proxy is presenting this drag as a native OS drag.
-    BeginDragProxy {
-        drag_id: u32,
-        respond: oneshot::Sender<Result<(), AgentError>>,
-    },
-    /// Fetch one file of a proxied drag to an exact path. Answers only when the
-    /// transfer finishes, so the caller can hold a drag promise open on it.
-    FulfillDragFile {
-        drag_id: u32,
-        index: u32,
-        dest: PathBuf,
-        respond: oneshot::Sender<Result<(), AgentError>>,
-    },
-    /// The proxy's OS drag session ended; no more files will be asked for.
-    EndDragProxy {
-        drag_id: u32,
     },
     Shutdown,
 }
@@ -426,57 +398,6 @@ impl Agent {
             })
             .map_err(|_| AgentError::SupervisorGone)?;
         rx.blocking_recv().map_err(|_| AgentError::SupervisorGone)?
-    }
-
-    /// Tell the agent that a platform drag proxy is presenting `drag_id` as a
-    /// native OS drag, so its files land where the operator drops them instead
-    /// of in a folder chosen up front.
-    pub fn begin_drag_proxy(&self, drag_id: u32) -> Result<(), AgentError> {
-        let (tx, rx) = oneshot::channel();
-        self.inner
-            .cmd_tx
-            .send(AgentCommand::BeginDragProxy {
-                drag_id,
-                respond: tx,
-            })
-            .map_err(|_| AgentError::SupervisorGone)?;
-        rx.blocking_recv().map_err(|_| AgentError::SupervisorGone)?
-    }
-
-    /// Fetch one file of a proxied drag to `dest`, returning only once it has
-    /// landed (or failed).
-    ///
-    /// **Blocks the calling thread for the whole transfer**, which is the point:
-    /// a drag promise is fulfilled by writing the file and only then reporting
-    /// completion, so callers hand this straight to the OS's promise callback
-    /// from a background queue. `index` comes from
-    /// [`AgentStateView::active_drags`].
-    pub fn fulfill_drag_file(
-        &self,
-        drag_id: u32,
-        index: u32,
-        dest: PathBuf,
-    ) -> Result<(), AgentError> {
-        let (tx, rx) = oneshot::channel();
-        self.inner
-            .cmd_tx
-            .send(AgentCommand::FulfillDragFile {
-                drag_id,
-                index,
-                dest,
-                respond: tx,
-            })
-            .map_err(|_| AgentError::SupervisorGone)?;
-        rx.blocking_recv().map_err(|_| AgentError::SupervisorGone)?
-    }
-
-    /// The proxy's OS drag session ended; drop the drag and abort anything still
-    /// in flight for it.
-    pub fn end_drag_proxy(&self, drag_id: u32) -> Result<(), AgentError> {
-        self.inner
-            .cmd_tx
-            .send(AgentCommand::EndDragProxy { drag_id })
-            .map_err(|_| AgentError::SupervisorGone)
     }
 
     /// Decline a dropped drag: nothing is transferred and the drop is forgotten.
@@ -829,13 +750,7 @@ fn handle_command_idle(
         AgentCommand::SetFileDestination { respond, .. } => {
             let _ = respond.send(Err(AgentError::NoSession));
         }
-        AgentCommand::BeginDragProxy { respond, .. }
-        | AgentCommand::FulfillDragFile { respond, .. } => {
-            let _ = respond.send(Err(AgentError::NoSession));
-        }
-        AgentCommand::RejectDrag { .. }
-        | AgentCommand::CancelStream { .. }
-        | AgentCommand::EndDragProxy { .. } => {}
+        AgentCommand::RejectDrag { .. } | AgentCommand::CancelStream { .. } => {}
         AgentCommand::Shutdown => {}
     }
 }
@@ -925,10 +840,6 @@ async fn run_session(
     let (completed_tx, mut completed_rx) = mpsc::channel::<Completed>(COMPLETED_QUEUE);
     let mut engine = StreamEngine::new(out_tx.clone(), completed_tx, transfers.clone());
     let mut writer_handle = tokio::spawn(writer_task(sink, out_rx));
-    // Promise fulfilment is request/response over an inherently streaming layer:
-    // `fulfill_drag_file` blocks its caller until the file lands, so park the
-    // responder here against the stream that will answer it.
-    let mut fulfillments: HashMap<u32, oneshot::Sender<Result<(), AgentError>>> = HashMap::new();
     let mut writer_dead = false;
 
     // Liveness: the writer task pings every PING_INTERVAL; here we just break
@@ -968,45 +879,16 @@ async fn run_session(
                             Err(e) => Err(AgentError::Drag(e)),
                         };
                         let _ = respond.send(result);
-                        publish_drag_state(hub, &drag);
+                        publish_pending_drop(hub, &drag);
                     }
                     AgentCommand::RejectDrag { drag_id } => {
                         for stream_id in drag.reject(drag_id) {
                             engine.cancel_inbound(stream_id, &out_tx).await;
                         }
-                        publish_drag_state(hub, &drag);
+                        publish_pending_drop(hub, &drag);
                     }
                     AgentCommand::CancelStream { stream_id } => {
                         engine.cancel_inbound(stream_id, &out_tx).await;
-                    }
-                    AgentCommand::BeginDragProxy { drag_id, respond } => {
-                        let result = drag.begin_proxy(drag_id).map_err(AgentError::Drag);
-                        let _ = respond.send(result);
-                        publish_drag_state(hub, &drag);
-                    }
-                    AgentCommand::FulfillDragFile { drag_id, index, dest, respond } => {
-                        match drag.pull_file(drag_id, index, dest) {
-                            Ok(req) => {
-                                let stream_id = engine.open_inbound(
-                                    req.compression, req.size, req.meta.clone(), req.sink());
-                                let open = drag.stream_open_for(&req, stream_id);
-                                // Register before sending, so a stream that
-                                // completes immediately still finds its waiter.
-                                fulfillments.insert(stream_id, respond);
-                                if out_tx.send(open).await.is_err() {
-                                    break 'session SessionExit::Reconnect;
-                                }
-                            }
-                            Err(e) => {
-                                let _ = respond.send(Err(AgentError::Drag(e)));
-                            }
-                        }
-                    }
-                    AgentCommand::EndDragProxy { drag_id } => {
-                        for stream_id in drag.end_proxy(drag_id) {
-                            engine.cancel_inbound(stream_id, &out_tx).await;
-                        }
-                        publish_drag_state(hub, &drag);
                     }
                     other => handle_command_idle(other, token_store, hub),
                 }
@@ -1068,15 +950,7 @@ async fn run_session(
                         drag.on_stream_failed(done.stream_id);
                     }
                 }
-                // Release a drag promise waiting on this stream, if any.
-                if let Some(respond) = fulfillments.remove(&done.stream_id) {
-                    let _ = respond.send(if done.success {
-                        Ok(())
-                    } else {
-                        Err(AgentError::TransferFailed)
-                    });
-                }
-                publish_drag_state(hub, &drag);
+                publish_pending_drop(hub, &drag);
             }
 
             // 4. Local clipboard change → ClipboardOffer.
@@ -1204,7 +1078,7 @@ async fn handle_inbound(
                 "peer Hello received; per-connection state reset"
             );
             // A fresh peer can't have a drop pending on the old one.
-            publish_drag_state(hub, drag);
+            publish_pending_drop(hub, drag);
             out_tx
                 .send(transport::build_hello())
                 .await
@@ -1268,7 +1142,7 @@ async fn handle_inbound(
                     }
                 }
             }
-            publish_drag_state(hub, drag);
+            publish_pending_drop(hub, drag);
         }
     }
     Ok(())
@@ -1292,15 +1166,11 @@ async fn start_pulls(
     Ok(())
 }
 
-/// Mirror the drag driver's UI-facing state into the hub: the drop waiting for a
-/// folder, and the drags a platform proxy could present natively.
-fn publish_drag_state(hub: &Arc<StateHub>, drag: &DragDriver) {
+/// Mirror the drag driver's "waiting for a destination" state into the hub, so
+/// the platform UI sees the prompt appear and disappear.
+fn publish_pending_drop(hub: &Arc<StateHub>, drag: &DragDriver) {
     let pending = drag.pending_drop();
-    let active = drag.active_drags();
-    hub.update(|v| {
-        v.pending_destination = pending;
-        v.active_drags = active;
-    });
+    hub.update(|v| v.pending_destination = pending);
 }
 
 async fn drain_until_close(conn: &mut Connection) -> SessionExit {

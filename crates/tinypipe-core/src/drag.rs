@@ -4,34 +4,21 @@
 //! and where to put it, and the shared [`crate::stream`] engine moves the bytes.
 //! It owns no streams and no tasks.
 //!
-//! ## Two ways a drop is delivered
+//! ## What this phase implements
 //!
-//! Both cover a drag that originates on the *client* and is dropped on the
-//! target — the operator drags a file off their own desktop onto the remote
-//! screen, and tinypipe is the **proxy** that receives the offer and lands the
-//! files. What differs is where they land:
-//!
-//! - **Folder delivery.** The drop asks the platform for a destination
-//!   directory and pulls every file into it. Works anywhere, including a
-//!   headless target, and is the only option on platforms with no drag proxy.
-//! - **Proxy delivery.** The platform presents the drag as a *native OS drag*
-//!   (see the macOS drag proxy), so the operator drops onto a real app and the
-//!   files land exactly there. Files are pulled one at a time, on demand, to a
-//!   path the receiving app names as it resolves each drag promise — see
-//!   [`DragDriver::begin_proxy`] / [`pull_file`](DragDriver::pull_file) /
-//!   [`end_proxy`](DragDriver::end_proxy).
-//!
-//! Capturing a drag that *starts* inside a target app (so it can be dropped on
-//! the client) still needs per-platform work, so a `StreamOpen` for a drag we
+//! Folder delivery for a drag that originates on the *client* and is dropped on
+//! the target — the operator drags a file out of their own desktop and onto the
+//! remote screen. tinypipe is the **proxy**: it receives the offer and lands the
+//! files. The reverse direction (capturing a drag out of a target app) and
+//! landing files exactly where they were dropped both need per-platform drag
+//! windows, which is the next phase; until then a `StreamOpen` for a drag we
 //! never announced is answered `UNAVAILABLE`.
 //!
 //! ## Lifecycle
 //!
 //! ```text
 //! DragOffer{drag_id}          → recorded; NO bytes flow (a drag is lazy)
-//! DragEnd{drag_id, DROPPED}   → folder: ask for a destination, pull into it
-//!                               proxy:  the OS drop target already chose;
-//!                                       files follow as promises resolve
+//! DragEnd{drag_id, DROPPED}   → needs a destination → pull the files into it
 //! DragEnd{drag_id, CANCELLED} → forget it; abort anything in flight
 //! ```
 //!
@@ -61,7 +48,7 @@ use tinypipe_protocol::v1::{
 };
 
 use crate::files;
-use crate::stream::{ItemMeta, PullDest, PullReq, PullSource};
+use crate::stream::{ItemMeta, PullReq, PullSource};
 use crate::transport::PeerCapabilities;
 
 /// Most drops that may sit waiting for a destination at once. A peer that opens
@@ -79,10 +66,6 @@ pub enum DragError {
     UnknownDrag(u32),
     #[error("destination is not a usable directory: {0}")]
     BadDestination(String),
-    #[error("drag {0} is not being delivered by a drag proxy")]
-    NotProxied(u32),
-    #[error("drag {drag_id} has no representation with index {index}")]
-    UnknownItem { drag_id: u32, index: u32 },
 }
 
 /// A dropped drag whose files are waiting on a destination directory.
@@ -123,20 +106,6 @@ enum DragPhase {
         landed: Vec<PathBuf>,
         failed: usize,
     },
-    /// A platform drag proxy owns this drag: the operator is dragging it across
-    /// the local desktop as a native OS drag, and files are pulled one at a
-    /// time, on demand, to wherever the receiving app asks for them.
-    ///
-    /// Unlike `Receiving`, there is no file count to wait for — the app may
-    /// resolve every promise, some, or none. The proxy tells us when it's over
-    /// via [`DragDriver::end_proxy`].
-    Proxied {
-        /// Set once `DragEnd{DROPPED}` arrives. Fulfilment normally follows the
-        /// drop, so the drag has to outlive it.
-        dropped: bool,
-        pulled: usize,
-        failed: usize,
-    },
 }
 
 struct DragState {
@@ -144,25 +113,6 @@ struct DragState {
     /// files; content forms have nowhere to go in a folder drop.
     files: Vec<DragFile>,
     phase: DragPhase,
-}
-
-/// A live drag the platform layer can present as a native OS drag.
-///
-/// Surfaced as soon as the offer arrives — before any drop — because the proxy
-/// window has to be up and anchored *while* the operator is still dragging.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ActiveDrag {
-    pub drag_id: u32,
-    /// One entry per file, in offer order: the peer's wire index (echo it back
-    /// to [`DragDriver::pull_file`]), the sanitized name, and the size.
-    pub files: Vec<ActiveDragFile>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ActiveDragFile {
-    pub index: u32,
-    pub name: String,
-    pub size: u64,
 }
 
 /// What the session should do after a drag message.
@@ -225,112 +175,6 @@ impl DragDriver {
             .iter()
             .find(|(_, s)| matches!(s.phase, DragPhase::AwaitingDestination))
             .map(|(id, s)| pending_drop_for(*id, s))
-    }
-
-    /// Drags a platform drag proxy could present right now, in arrival order.
-    ///
-    /// Reported while the operator is still dragging — the proxy has to be up
-    /// and anchored before the drop, not after it.
-    pub fn active_drags(&self) -> Vec<ActiveDrag> {
-        self.drags
-            .iter()
-            .filter(|(_, s)| matches!(s.phase, DragPhase::Live | DragPhase::Proxied { .. }))
-            .map(|(id, s)| ActiveDrag {
-                drag_id: *id,
-                files: s
-                    .files
-                    .iter()
-                    .map(|f| ActiveDragFile {
-                        index: f.index,
-                        name: f.name.clone(),
-                        size: f.size,
-                    })
-                    .collect(),
-            })
-            .collect()
-    }
-
-    /// Claim a drag for proxy delivery: the platform has raised a native OS drag
-    /// for it, so its files land wherever the operator drops them instead of in
-    /// a folder chosen up front.
-    ///
-    /// Idempotent, so a proxy that re-arms mid-drag doesn't have to track
-    /// whether it already claimed this one.
-    pub fn begin_proxy(&mut self, drag_id: u32) -> Result<(), DragError> {
-        let Some(state) = self.drags.get_mut(&drag_id) else {
-            return Err(DragError::UnknownDrag(drag_id));
-        };
-        match state.phase {
-            DragPhase::Proxied { .. } => Ok(()),
-            // Claiming after the drop is fine: the proxy may only learn the drag
-            // was accepted once the receiving app asks for a file.
-            DragPhase::Live | DragPhase::AwaitingDestination => {
-                let dropped = matches!(state.phase, DragPhase::AwaitingDestination);
-                state.phase = DragPhase::Proxied {
-                    dropped,
-                    pulled: 0,
-                    failed: 0,
-                };
-                debug!(drag_id, dropped, "drag claimed by a platform drag proxy");
-                Ok(())
-            }
-            DragPhase::Receiving { .. } => Err(DragError::NotProxied(drag_id)),
-        }
-    }
-
-    /// Pull one file of a proxied drag to an exact path.
-    ///
-    /// This is the drag-promise path: the receiving app names the destination
-    /// when it resolves the promise, so the file lands where it was dropped
-    /// rather than in a folder picked in advance. `index` is the peer's wire
-    /// index from [`ActiveDrag`].
-    ///
-    /// Unlike the folder path, a representation can be pulled more than once —
-    /// an app may resolve the same promise again — so nothing is consumed here.
-    pub fn pull_file(
-        &mut self,
-        drag_id: u32,
-        index: u32,
-        dest: PathBuf,
-    ) -> Result<PullReq, DragError> {
-        let Some(state) = self.drags.get_mut(&drag_id) else {
-            return Err(DragError::UnknownDrag(drag_id));
-        };
-        if !matches!(state.phase, DragPhase::Proxied { .. }) {
-            return Err(DragError::NotProxied(drag_id));
-        }
-        let Some((slot, file)) = state
-            .files
-            .iter()
-            .enumerate()
-            .find(|(_, f)| f.index == index)
-        else {
-            return Err(DragError::UnknownItem { drag_id, index });
-        };
-        trace!(drag_id, index, dest = %dest.display(), "pulling a dropped file");
-        Ok(PullReq {
-            source: PullSource::Drag { drag_id, index },
-            slot,
-            compression: file.compression,
-            size: file.size,
-            meta: ItemMeta {
-                mime: file.mime.clone(),
-                file_name: Some(file.name.clone()),
-            },
-            dest: PullDest::Exact(dest),
-        })
-    }
-
-    /// The platform's drag proxy is done with this drag — the OS drag session
-    /// ended and no further promises will be resolved. Returns any still
-    /// in-flight streams to abort.
-    pub fn end_proxy(&mut self, drag_id: u32) -> Vec<u32> {
-        if let Some(state) = self.drags.remove(&drag_id) {
-            if let DragPhase::Proxied { pulled, failed, .. } = state.phase {
-                info!(drag_id, files = pulled, failed, "proxied drag finished");
-            }
-        }
-        self.take_streams_of(drag_id)
     }
 
     // ─── Inbound drag messages ──────────────────────────────────────────────
@@ -427,15 +271,6 @@ impl DragDriver {
             trace!(drag_id, "DragEnd for an unknown drag; ignoring");
             return DragEndOutcome::Nothing;
         };
-        if let DragPhase::Proxied { dropped, .. } = &mut state.phase {
-            // A proxy is presenting this as a native OS drag, so the drop target
-            // already chose where the files go — there is no folder to ask for.
-            // Fulfilment normally arrives after the drop, so the drag lives on
-            // until the proxy calls `end_proxy`.
-            *dropped = true;
-            debug!(drag_id, "proxied drag dropped; awaiting promise fulfilment");
-            return DragEndOutcome::Nothing;
-        }
         if !matches!(state.phase, DragPhase::Live) {
             warn!(
                 drag_id,
@@ -505,7 +340,7 @@ impl DragDriver {
                     mime: f.mime.clone(),
                     file_name: Some(f.name.clone()),
                 },
-                dest: PullDest::Dir(dir.clone()),
+                dest_dir: Some(dir.clone()),
             })
             .collect();
 
@@ -583,22 +418,6 @@ impl DragDriver {
         let Some(state) = self.drags.get_mut(&drag_id) else {
             return;
         };
-        if let DragPhase::Proxied { pulled, failed, .. } = &mut state.phase {
-            match landed_at {
-                Some(path) => {
-                    *pulled += 1;
-                    trace!(drag_id, path = %path.display(), "proxied file delivered");
-                }
-                None => {
-                    *failed += 1;
-                    warn!(drag_id, "a proxied file failed to transfer");
-                }
-            }
-            // No completion check: the receiving app decides how many promises
-            // it resolves, so only `end_proxy` ends a proxied drag.
-            return;
-        }
-
         let DragPhase::Receiving {
             dir,
             outstanding,
@@ -771,7 +590,7 @@ mod tests {
         assert_eq!(reqs.len(), 2);
         for (i, req) in reqs.iter().enumerate() {
             assert_eq!(req.slot, i);
-            assert_eq!(req.dest, PullDest::Dir(dir.0.clone()));
+            assert_eq!(req.dest_dir.as_ref(), Some(&dir.0));
             assert!(req.meta.file_name.is_some(), "each pull is a file");
             assert!(matches!(req.source, PullSource::Drag { drag_id: 3, .. }));
         }
@@ -1021,151 +840,6 @@ mod tests {
             "a fully delivered drag is forgotten, not leaked"
         );
         assert!(d.pending_drop().is_none());
-    }
-
-    // ─── Proxy delivery (phase 3) ───────────────────────────────────────────
-
-    /// A drag is offered to the proxy while it is still *live*, not after the
-    /// drop — the OS drag has to be up and anchored during the gesture.
-    #[test]
-    fn a_live_drag_is_offered_to_the_proxy() {
-        let mut d = DragDriver::new();
-        d.handle_offer(drag_offer(1, vec![file_rep(4, "a.txt", 10)]));
-
-        let active = d.active_drags();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].drag_id, 1);
-        assert_eq!(active[0].files.len(), 1);
-        // The peer's own index is what comes back in, not our slot number.
-        assert_eq!(active[0].files[0].index, 4);
-        assert_eq!(active[0].files[0].name, "a.txt");
-        assert_eq!(active[0].files[0].size, 10);
-    }
-
-    /// A proxied drop doesn't ask for a folder — the OS drop target already
-    /// decided — and the drag survives the drop so promises can still be
-    /// fulfilled afterwards.
-    #[test]
-    fn proxied_drop_needs_no_folder_and_outlives_the_drop() {
-        let dir = TempDir::new("proxy-drop");
-        let mut d = DragDriver::new();
-        d.handle_offer(drag_offer(1, vec![file_rep(0, "a.txt", 4)]));
-        d.begin_proxy(1).unwrap();
-
-        assert!(matches!(
-            d.handle_end(drag_end(1, drag_end::Status::DragStatusDropped)),
-            DragEndOutcome::Nothing
-        ));
-        assert!(
-            d.pending_drop().is_none(),
-            "no folder prompt for a proxied drop"
-        );
-
-        // Fulfilment arrives after the drop and still works.
-        let req = d.pull_file(1, 0, dir.0.join("wherever.txt")).unwrap();
-        assert_eq!(req.dest, PullDest::Exact(dir.0.join("wherever.txt")));
-        assert!(matches!(
-            req.source,
-            PullSource::Drag {
-                drag_id: 1,
-                index: 0
-            }
-        ));
-    }
-
-    /// The same representation can be fulfilled more than once — an app may
-    /// resolve a promise again — so a pull consumes nothing.
-    #[test]
-    fn a_proxied_file_can_be_pulled_more_than_once() {
-        let dir = TempDir::new("proxy-repeat");
-        let mut d = DragDriver::new();
-        d.handle_offer(drag_offer(1, vec![file_rep(0, "a.txt", 4)]));
-        d.begin_proxy(1).unwrap();
-        assert!(d.pull_file(1, 0, dir.0.join("one.txt")).is_ok());
-        assert!(d.pull_file(1, 0, dir.0.join("two.txt")).is_ok());
-    }
-
-    /// Pulls are refused unless a proxy owns the drag, and an index the offer
-    /// never carried is refused too.
-    #[test]
-    fn pull_file_refuses_unproxied_drags_and_unknown_items() {
-        let dir = TempDir::new("proxy-refuse");
-        let mut d = DragDriver::new();
-        d.handle_offer(drag_offer(1, vec![file_rep(0, "a.txt", 4)]));
-
-        // Not claimed by a proxy yet.
-        assert!(matches!(
-            d.pull_file(1, 0, dir.0.join("x")),
-            Err(DragError::NotProxied(1))
-        ));
-        d.begin_proxy(1).unwrap();
-        assert!(matches!(
-            d.pull_file(1, 99, dir.0.join("x")),
-            Err(DragError::UnknownItem {
-                drag_id: 1,
-                index: 99
-            })
-        ));
-        assert!(matches!(
-            d.pull_file(7, 0, dir.0.join("x")),
-            Err(DragError::UnknownDrag(7))
-        ));
-    }
-
-    /// A drag already being delivered to a folder can't also be proxied.
-    #[test]
-    fn folder_delivery_and_proxy_delivery_are_exclusive() {
-        let dir = TempDir::new("proxy-exclusive");
-        let mut d = DragDriver::new();
-        d.handle_offer(drag_offer(1, vec![file_rep(0, "a.txt", 4)]));
-        d.handle_end(drag_end(1, drag_end::Status::DragStatusDropped));
-        d.set_destination(1, dir.0.clone()).unwrap();
-        assert!(matches!(d.begin_proxy(1), Err(DragError::NotProxied(1))));
-    }
-
-    /// Claiming twice is fine — a proxy that re-arms mid-drag needn't track it.
-    #[test]
-    fn begin_proxy_is_idempotent() {
-        let mut d = DragDriver::new();
-        d.handle_offer(drag_offer(1, vec![file_rep(0, "a.txt", 4)]));
-        assert!(d.begin_proxy(1).is_ok());
-        assert!(d.begin_proxy(1).is_ok());
-    }
-
-    /// Only `end_proxy` ends a proxied drag, and it reports in-flight streams to
-    /// abort so a half-written promise leaves nothing behind.
-    #[test]
-    fn end_proxy_finishes_the_drag_and_aborts_in_flight_streams() {
-        let dir = TempDir::new("proxy-end");
-        let mut d = DragDriver::new();
-        d.handle_offer(drag_offer(1, vec![file_rep(0, "a.txt", 4)]));
-        d.begin_proxy(1).unwrap();
-        let req = d.pull_file(1, 0, dir.0.join("a.txt")).unwrap();
-        let _ = d.stream_open_for(&req, 42);
-
-        // Delivering a file does NOT finish the drag: the app decides how many
-        // promises to resolve.
-        d.on_stream_file_complete(42, dir.0.join("a.txt"));
-        assert!(
-            d.drags.contains_key(&1),
-            "still live until the proxy says stop"
-        );
-
-        let req2 = d.pull_file(1, 0, dir.0.join("b.txt")).unwrap();
-        let _ = d.stream_open_for(&req2, 43);
-        assert_eq!(d.end_proxy(1), vec![43], "the unfinished stream is aborted");
-        assert!(d.drags.is_empty());
-        assert!(d.active_drags().is_empty());
-    }
-
-    /// A cancelled proxied drag is forgotten like any other.
-    #[test]
-    fn cancelling_a_proxied_drag_forgets_it() {
-        let mut d = DragDriver::new();
-        d.handle_offer(drag_offer(1, vec![file_rep(0, "a.txt", 4)]));
-        d.begin_proxy(1).unwrap();
-        d.handle_end(drag_end(1, drag_end::Status::DragStatusCancelled));
-        assert!(d.active_drags().is_empty());
     }
 
     /// A `Hello` reset clears every drag, so a reconnected peer starts clean and
