@@ -2805,7 +2805,6 @@ dependencies = [
  "tinypipe-core",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -2843,7 +2842,6 @@ dependencies = [
  "tinypipe-core",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "windows 0.62.2",
  "windows-collections",
 ]

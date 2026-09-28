@@ -39,7 +39,6 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
 use tracing::info;
-use tracing_subscriber::EnvFilter;
 
 use tinypipe_core::{
     autostart, Agent, AgentStateKind, Candidate, KeyringStore, MIME_IMAGE_PNG, MIME_TEXT_HTML,
@@ -147,7 +146,7 @@ fn main() -> ExitCode {
 
 fn real_main() -> Result<()> {
     let args = Args::parse();
-    init_tracing();
+    tinypipe_core::init_tracing("tinypipe_core=info,smoke=info");
 
     if let Some(cmd) = args.autostart {
         return handle_autostart(cmd);
@@ -312,14 +311,4 @@ fn handle_autostart(cmd: AutostartCmd) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("tinypipe_core=info,smoke=info")),
-        )
-        .with_writer(std::io::stderr)
-        .try_init();
 }

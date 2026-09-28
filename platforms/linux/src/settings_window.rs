@@ -13,7 +13,7 @@ use gtk4::{
 };
 use tracing::warn;
 
-use tinypipe_core::{Agent, AgentStateKind, AgentStateView};
+use tinypipe_core::{Agent, AgentStateKind};
 
 pub fn show(app: &Application, agent: Rc<Agent>) {
     let state = agent.state();
@@ -33,7 +33,7 @@ pub fn show(app: &Application, agent: Rc<Agent>) {
 
     // -------- Status section --------
     vbox.append(&section_header("Status"));
-    vbox.append(&label_line(&format!("State: {}", state_label(&state))));
+    vbox.append(&label_line(&format!("State: {}", state.kind.label())));
     if !state.device_serial.is_empty() {
         vbox.append(&label_line(&format!(
             "Device serial: {}",
@@ -93,14 +93,4 @@ fn section_header(text: &str) -> Label {
 
 fn label_line(text: &str) -> Label {
     Label::builder().label(text).xalign(0.0).build()
-}
-
-fn state_label(state: &AgentStateView) -> &'static str {
-    match state.kind {
-        AgentStateKind::Absent => "KVM device not detected",
-        AgentStateKind::Pairing => "Waiting for pairing",
-        AgentStateKind::Connecting => "Connecting…",
-        AgentStateKind::Authenticated => "Connected",
-        AgentStateKind::Transient => "Reconnecting…",
-    }
 }

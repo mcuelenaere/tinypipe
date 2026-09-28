@@ -15,7 +15,7 @@ use native_windows_gui as nwg;
 use nwg::NativeUi;
 use tracing::{info, warn};
 
-use tinypipe_core::{Agent, AgentStateKind, AgentStateView, KeyringStore, PendingDrop};
+use tinypipe_core::{Agent, AgentStateKind, KeyringStore, PendingDrop};
 
 use crate::discovery;
 
@@ -121,7 +121,8 @@ impl TinypipeApp {
         let Some(agent) = borrow.as_ref() else { return };
         let state = agent.state();
 
-        self.tray.set_tip(&status_tip(&state));
+        self.tray
+            .set_tip(&format!("tinypipe — {}", state.kind.label()));
 
         // Surface state-appropriate actions in the menu.
         self.pair_item
@@ -216,18 +217,4 @@ impl TinypipeApp {
     fn quit(&self) {
         nwg::stop_thread_dispatch();
     }
-}
-
-fn status_label(state: &AgentStateView) -> &'static str {
-    match state.kind {
-        AgentStateKind::Absent => "KVM device not detected",
-        AgentStateKind::Pairing => "Waiting for pairing",
-        AgentStateKind::Connecting => "Connecting…",
-        AgentStateKind::Authenticated => "Connected",
-        AgentStateKind::Transient => "Reconnecting…",
-    }
-}
-
-fn status_tip(state: &AgentStateView) -> String {
-    format!("tinypipe — {}", status_label(state))
 }

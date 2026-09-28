@@ -305,17 +305,13 @@ fn lookup_guid(
 /// Parse a `["key=value", "key2=value2"]` style WinRT TXT array into a
 /// dictionary. Entries without `=` are stored with an empty value.
 fn parse_txt(entries: &[String]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    for entry in entries {
-        if let Some(eq_idx) = entry.find('=') {
-            let key = entry[..eq_idx].to_string();
-            let value = entry[eq_idx + 1..].to_string();
-            out.insert(key, value);
-        } else {
-            out.insert(entry.clone(), String::new());
-        }
-    }
-    out
+    entries
+        .iter()
+        .map(|e| {
+            let (key, value) = e.split_once('=').unwrap_or((e, ""));
+            (key.to_string(), value.to_string())
+        })
+        .collect()
 }
 
 // ─── GUID → interface-index plumbing ───────────────────────────────────────

@@ -14,7 +14,6 @@ path = "src/main.rs"
 [dependencies]
 tinypipe-core = { path = "../../crates/tinypipe-core" }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 # In-process pure-Rust mDNS browser for the `_tinypipe-relay._tcp.local`
 # service. Opens its own UDP 5353 socket rather than going through
