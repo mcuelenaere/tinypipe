@@ -256,10 +256,14 @@ private final class ResolveSession {
             finish()
             return
         }
+        // The interface name (`en7`) goes to the allow prompt, where a
+        // device answering over Wi-Fi instead of USB stands out.
+        var nameBuf = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
+        let interface = if_indextoname(scopeId, &nameBuf).map { String(cString: $0) } ?? ""
         // `addCandidate` validates the address is fe80::/10 and pushes
         // into the supervisor's channel. Empty return = success; a
         // non-empty string is an error we surface to the discovery log.
-        let err = agent.addCandidate(scopeId, addrString, deviceId, port).toString()
+        let err = agent.addCandidate(scopeId, addrString, deviceId, port, interface).toString()
         if err.isEmpty {
             discoveryLog.debug(
                 "mDNS resolved candidate: device_id=\(deviceId, privacy: .public) addr=\(addrString, privacy: .public) scope=\(scopeId) port=\(port)"

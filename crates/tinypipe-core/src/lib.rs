@@ -5,8 +5,9 @@
 //! shared forward-only streaming engine ([`stream`]) and the file plumbing it
 //! lands bytes through ([`files`]), the two features that ride it — clipboard
 //! sync ([`clip`] + [`clipboard`]) and drag-and-drop ([`drag`]) — plus the OS
-//! keychain token store ([`secrets`]) and the autostart plumbing
-//! ([`autostart`]). [`agent`] ties them together into one supervised session.
+//! keychain store for each device's agent key and relay pin ([`secrets`]) and
+//! the autostart plumbing ([`autostart`]). [`agent`] ties them together into
+//! one supervised session.
 //!
 //! The crate is `unsafe`-free.
 
@@ -31,7 +32,7 @@ pub use clipboard::{
     ClipboardBridge, ClipboardError, ClipboardSink, Representation, WatcherHandle, MIME_IMAGE_PNG,
     MIME_TEXT_HTML, MIME_TEXT_PLAIN, MIME_URI_LIST,
 };
-pub use discovery::{is_usb_link_local, Candidate};
+pub use discovery::{eui64_mac, is_usb_link_local, valid_device_id, Candidate};
 pub use drag::{ActiveDrag, ActiveDragFile, DragDriver, DragError, PendingDrop};
 pub use files::{sanitize_file_name, FileError};
 pub use progress::{Direction, StreamProgress, Transfers};

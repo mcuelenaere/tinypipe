@@ -64,14 +64,20 @@ mod ffi {
         #[swift_bridge(swift_name = "deviceSerial")]
         fn device_serial(&self) -> String;
 
+        #[swift_bridge(swift_name = "deviceMac")]
+        fn device_mac(&self) -> String;
+
+        #[swift_bridge(swift_name = "deviceInterface")]
+        fn device_interface(&self) -> String;
+
         #[swift_bridge(swift_name = "lastMessage")]
         fn last_message(&self) -> String;
 
-        #[swift_bridge(swift_name = "submitToken")]
-        fn submit_token(&self, base32: &str) -> String;
+        #[swift_bridge(swift_name = "allowDevice")]
+        fn allow_device(&self, device_id: &str) -> String;
 
-        #[swift_bridge(swift_name = "forgetToken")]
-        fn forget_token(&self) -> String;
+        #[swift_bridge(swift_name = "forgetDevice")]
+        fn forget_device(&self) -> String;
 
         #[swift_bridge(swift_name = "setAutostart")]
         fn set_autostart(&self, enabled: bool) -> String;
@@ -89,6 +95,7 @@ mod ffi {
             peer: &str,
             device_id: &str,
             tcp_port: u16,
+            interface: &str,
         ) -> String;
 
         #[swift_bridge(swift_name = "pendingDropDragId")]
@@ -176,19 +183,34 @@ impl AgentHandle {
         self.with_state(|s| s.device_serial.clone())
     }
 
+    /// The device's USB NIC MAC for the allow prompt; empty when unknown.
+    pub fn device_mac(&self) -> String {
+        self.with_state(|s| s.device_mac.clone().unwrap_or_default())
+    }
+
+    /// The interface the device was found on, for the allow prompt; empty
+    /// when unknown.
+    pub fn device_interface(&self) -> String {
+        self.with_state(|s| s.device_interface.clone())
+    }
+
     pub fn last_message(&self) -> String {
         self.with_state(|s| s.last_message.clone().unwrap_or_default())
     }
 
-    pub fn submit_token(&self, base32: &str) -> String {
-        match self.inner.as_ref().unwrap().submit_token(base32) {
+    /// The user allowed `device_id` (the prompt, or the menu fallback).
+    /// Empty string on success, else the error.
+    pub fn allow_device(&self, device_id: &str) -> String {
+        match self.inner.as_ref().unwrap().allow_device(device_id) {
             Ok(()) => String::new(),
             Err(e) => format!("{e}"),
         }
     }
 
-    pub fn forget_token(&self) -> String {
-        match self.inner.as_ref().unwrap().forget_token() {
+    /// Forget the current device and drop its session. Empty string on
+    /// success, else the error.
+    pub fn forget_device(&self) -> String {
+        match self.inner.as_ref().unwrap().forget_device() {
             Ok(()) => String::new(),
             Err(e) => format!("{e}"),
         }
@@ -308,7 +330,8 @@ impl AgentHandle {
     ///
     /// `peer` is the bare IPv6 string with no scope suffix
     /// (e.g. `"fe80::02ab:cdff:fe12:3456"`). The interface index goes
-    /// in `scope_id` separately. We filter to `fe80::/10` here — any
+    /// in `scope_id` separately, and its name (`"en7"`, for the allow
+    /// prompt) in `interface`. We filter to `fe80::/10` here — any
     /// non-link-local advertisement is silently dropped, since the
     /// relay only binds to its USB-side link-local address.
     pub fn add_candidate(
@@ -317,6 +340,7 @@ impl AgentHandle {
         peer: &str,
         device_id: &str,
         tcp_port: u16,
+        interface: &str,
     ) -> String {
         let parsed: Ipv6Addr = match peer.parse() {
             Ok(a) => a,
@@ -332,6 +356,7 @@ impl AgentHandle {
             peer: parsed,
             device_id: device_id.to_string(),
             tcp_port,
+            interface: interface.to_string(),
         };
         match self.candidate_tx.try_send(candidate) {
             Ok(()) => String::new(),

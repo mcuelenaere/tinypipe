@@ -26,6 +26,11 @@ struct TinypipeApp: App {
             guard let agent else { return }
             DropDestinationPrompt.present(for: drop, agent: agent)
         }
+        // Likewise a newly detected device waits for the user to allow it.
+        agent.newDeviceHandler = { [weak agent] deviceId in
+            guard let agent else { return }
+            DevicePrompt.present(deviceId: deviceId, agent: agent)
+        }
     }
 
     var body: some Scene {
@@ -33,11 +38,6 @@ struct TinypipeApp: App {
             MenuBarContent(agent: agent)
         }
         .menuBarExtraStyle(.menu)
-
-        Window(WindowID.pairTitle, id: WindowID.pair) {
-            PairWindow(agent: agent)
-        }
-        .windowResizability(.contentSize)
 
         // Settings scene rather than a plain Window — gives the dedicated
         // "Preferences" appearance (subtly tinted background so the .grouped
@@ -49,17 +49,9 @@ struct TinypipeApp: App {
     }
 }
 
-enum WindowID {
-    static let pair = "pair"
-    /// Also used by `findWindow(titled:)` to locate the NSWindow — must
-    /// match the `Window` scene's title.
-    static let pairTitle = "Pair with KVM device"
-}
-
 /// Contents of the dropdown when the user clicks the menu-bar icon.
 struct MenuBarContent: View {
     let agent: AgentObservable
-    @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
@@ -82,14 +74,15 @@ struct MenuBarContent: View {
 
         Divider()
 
+        // The way back after "Don't Allow": connect without asking again.
         if agent.stateKind == .pairing {
-            Button(action: openPair) {
-                Label("Pair…", systemImage: "key.horizontal.fill")
+            Button(action: { DevicePrompt.allow(deviceId: agent.deviceSerial, agent: agent) }) {
+                Label("Connect to KVM device", systemImage: "checkmark.shield")
             }
         }
         if agent.stateKind == .authenticated {
-            Button(action: { agent.forgetToken() }) {
-                Label("Forget token", systemImage: "key.slash")
+            Button(action: { agent.forgetDevice() }) {
+                Label("Forget this device", systemImage: "xmark.shield")
             }
         }
         Button(action: showSettings) {
@@ -110,39 +103,11 @@ struct MenuBarContent: View {
         return "\(t.label) — \(Int(fraction * 100))%"
     }
 
-    private func openPair() {
-        // `openWindow(id:)` instantiates the SwiftUI Window scene if it
-        // isn't open yet, but in `LSUIElement` apps it doesn't reliably
-        // bring an already-open-but-buried window to the front. We force
-        // both: activate the process, then locate the underlying NSWindow
-        // and key/order-front it ourselves. The DispatchQueue tick gives
-        // SwiftUI a runloop pass to materialise the NSWindow when this is
-        // the first invocation.
-        openWindow(id: WindowID.pair)
-        DispatchQueue.main.async {
-            NSApplication.shared.activate(ignoringOtherApps: true)
-            if let window = findWindow(titled: WindowID.pairTitle) {
-                window.level = .floating  // belt-and-suspenders alongside
-                                          // PairWindow's WindowConfigurator
-                window.makeKeyAndOrderFront(nil)
-                window.orderFrontRegardless()
-            }
-        }
-    }
-
     /// Wraps the SwiftUI `openSettings` environment action so we can also
     /// force-activate the app — LSUIElement apps don't auto-focus on
     /// scene open.
     private func showSettings() {
         openSettings()
         NSApplication.shared.activate(ignoringOtherApps: true)
-    }
-
-    /// Find a top-level `NSWindow` by exact title. The pair window's title
-    /// is set in the `Window(_:id:)` initializer in `TinypipeApp.body`, so
-    /// matching by title is stable. (SwiftUI's `NSWindow.identifier`
-    /// derived from the scene id is undocumented and not relied on.)
-    private func findWindow(titled title: String) -> NSWindow? {
-        NSApplication.shared.windows.first { $0.title == title }
     }
 }

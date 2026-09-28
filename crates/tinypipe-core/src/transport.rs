@@ -3,31 +3,34 @@
 //! Lifecycle:
 //!
 //! 1. Open a TCP6 connection to `[<peer>%<iface>]:7782`.
-//! 2. Wrap it in TLS using [`rustls_client_config_insecure`] — cert
-//!    verification is disabled because USB is point-to-point and the
-//!    pairing token is the actual authenticator.
-//! 3. Run the WebSocket HTTP/1.1 upgrade on `/agent` with the
-//!    `Authorization: Bearer <hyphen-grouped base32 token>` header. The
-//!    hyphen grouping is cosmetic but matches what `FormatTokenForDisplay`
-//!    shows in the UI, making relay logs grep-friendly.
-//! 4. Hand the caller a [`Connection`] that streams `v1::Envelope`s. We
-//!    do **not** send our [`v1::Hello`] on WS-open. The Hello dance is
-//!    client-initiated: when a client (web UI) eventually connects on
-//!    the other side of the relay's WebRTC `host_bridge`, it ships its
-//!    own Hello; `ClipDriver::handle_inbound` then responds with ours.
-//!    Until that happens the WS sits idle (modulo pings) — the
-//!    steady-state "agent installed, waiting for a client" mode.
+//! 2. Wrap it in TLS with [`SelfSignedRelay`]: the relay's certificate is
+//!    self-signed, so any certificate is accepted *provided the peer proves it
+//!    holds that certificate's key* (the handshake signatures are verified).
+//! 3. Before sending anything, hold the certificate to the device's pin
+//!    ([`check_pin`]): the hash stored the first time we connected after the
+//!    user allowed the device. A different certificate is a different device,
+//!    or something in the middle — [`TransportError::RelayChanged`].
+//! 4. Run the WebSocket HTTP/1.1 upgrade on `/agent`. The relay doesn't
+//!    authenticate us; the client does, from our [`build_agent_hello`].
+//! 5. Hand the caller a [`Connection`] that streams `v1::Envelope`s. We do
+//!    **not** send a hello on WS-open. The handshake is client-initiated:
+//!    when a client (web UI) eventually connects on the other side of the
+//!    relay's WebRTC `host_bridge`, it ships its `ClientHello`; the session
+//!    loop answers with our `AgentHello`. Until that happens the WS sits idle
+//!    (modulo pings) — the steady-state "agent installed, waiting for a
+//!    client" mode.
 //!
 //! Errors are typed so the supervisor task in `agent.rs` can map them to
 //! UI states:
 //!
-//! - [`TransportError::Unauthorized`] (`401`) → `Pairing`, clear cached token.
+//! - [`TransportError::RelayChanged`] → forget the device; the user is asked
+//!   again.
 //! - [`TransportError::Forbidden`] (`403`) → `Absent`, clipboard_sync is off
 //!   on the device.
 //! - [`TransportError::ServiceUnavailable`] (`503`) → retry shortly; listener
 //!   not yet bound.
 //! - [`TransportError::Closed`] with a peer close code → see the spec for the
-//!   `4001 token-rotated` / `4002 disabled` / `1011 going away` mapping.
+//!   `4002 disabled` / `4003 closed by the client` mapping.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,7 +38,9 @@ use std::time::{Duration, Instant};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use http::Request;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::{ClientConfig, RootCertStore, SignatureScheme};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use thiserror::Error;
@@ -50,18 +55,10 @@ use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_tungstenite::{client_async_with_config, WebSocketStream};
 use tracing::{debug, trace};
 
-use tinypipe_protocol::v1::{envelope, Compression, Feature, Hello};
+use tinypipe_protocol::v1::{envelope, AgentHello, Capabilities, Compression, Feature};
 use tinypipe_protocol::{codec, v1::Envelope};
 
 use crate::discovery::Candidate;
-
-/// Token-display format expected by the relay. The device's UI shows the token
-/// hyphen-grouped 5+5+…+6 for readability; the relay accepts either form
-/// thanks to `DecodeToken`, but we send the grouped form so logs match.
-fn token_to_header(token: &[u8; 32]) -> String {
-    let raw = data_encoding::BASE32_NOPAD.encode(token);
-    tinypipe_protocol::format_token_for_display(&raw)
-}
 
 #[derive(Error, Debug)]
 pub enum TransportError {
@@ -71,8 +68,8 @@ pub enum TransportError {
     Rustls(#[from] rustls::Error),
     #[error("ws handshake failed: {0}")]
     Handshake(String),
-    #[error("ws upgrade returned 401 Unauthorized (token rejected)")]
-    Unauthorized,
+    #[error("the KVM device presented a different TLS certificate than when it was allowed")]
+    RelayChanged,
     #[error("ws upgrade returned 403 Forbidden (clipboard_sync disabled on the KVM device)")]
     Forbidden,
     #[error("ws upgrade returned 503 Service Unavailable (listener not ready)")]
@@ -233,12 +230,20 @@ where
     }
 }
 
-/// Open a TLS-WebSocket connection to a discovered candidate. Returns
-/// the [`Connection`] as soon as the upgrade succeeds — we do **not**
-/// send our Hello here. The Hello dance is client-initiated: the agent
-/// ships its Hello in response to the client's Hello, not on WS-open
-/// (see the module-level doc comment).
-pub async fn open(candidate: &Candidate, token: &[u8; 32]) -> Result<Connection, TransportError> {
+/// Open a TLS-WebSocket connection to a discovered candidate.
+///
+/// `pin` is the certificate hash stored for this device, or `None` on the
+/// first connection since the user allowed it. In that case `pin_first_use`
+/// gets the hash of whatever answered, right after the TLS handshake — so the
+/// first handshake is the one pinned, even if the upgrade then fails.
+///
+/// Returns as soon as the upgrade succeeds — we do **not** send our hello
+/// here (see the module-level doc comment).
+pub async fn open(
+    candidate: &Candidate,
+    pin: Option<&[u8; 32]>,
+    pin_first_use: impl FnOnce(&[u8; 32]),
+) -> Result<Connection, TransportError> {
     // 1. TCP connect with the zoned address. The scope_id is already on
     //    `candidate` — each platform backend fills it from the interface
     //    index of the NIC the mDNS advertisement resolved on.
@@ -246,21 +251,31 @@ pub async fn open(candidate: &Candidate, token: &[u8; 32]) -> Result<Connection,
         std::net::SocketAddrV6::new(candidate.peer, candidate.tcp_port, 0, candidate.scope_id);
     let tcp = TcpStream::connect(sock_addr).await?;
 
-    // 2. TLS without verification.
-    let tls_config = rustls_client_config_insecure();
+    // 2. TLS: any certificate, as long as the peer holds its key.
+    let tls_config = rustls_client_config();
     let connector = TlsConnector::from(Arc::new(tls_config));
     let sni = rustls_pki_types::ServerName::IpAddress(std::net::IpAddr::V6(candidate.peer).into());
     let tls_stream = connector.connect(sni, tcp).await?;
 
-    // 3. Build the WS upgrade request. Tungstenite will fill in the
+    // 3. Is this the relay the user allowed? Decided before we send a byte.
+    let cert = tls_stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .ok_or_else(|| TransportError::Handshake("relay sent no certificate".into()))?;
+    let cert_hash = check_pin(pin, cert.as_ref())?;
+    if pin.is_none() {
+        pin_first_use(&cert_hash);
+    }
+
+    // 4. Build the WS upgrade request. Tungstenite will fill in the
     //    Sec-WebSocket-Key / Version itself when we use a Request.
     let host_header = format!("[{}]:{}", candidate.peer, candidate.tcp_port);
-    let auth = format!("Bearer {}", token_to_header(token));
     let req = Request::builder()
         .method("GET")
         .uri(format!("wss://{host_header}/agent"))
         .header("Host", host_header)
-        .header("Authorization", auth)
         .header("Upgrade", "websocket")
         .header("Connection", "Upgrade")
         .header("Sec-WebSocket-Version", "13")
@@ -279,22 +294,36 @@ pub async fn open(candidate: &Candidate, token: &[u8; 32]) -> Result<Connection,
 
     debug!(status = %response.status(), "WS upgrade succeeded");
 
-    // 4. Done — the WS is open and idle. We do NOT send our Hello here:
+    // 5. Done — the WS is open and idle. We do NOT send our hello here:
     //    the client (web UI on the other side of the relay's WebRTC
-    //    `host_bridge`) initiates the Hello dance, and `ClipDriver`
-    //    responds with ours from the read loop. With no client connected
-    //    yet, the WS sits idle modulo pings.
+    //    `host_bridge`) initiates the handshake, and the session loop
+    //    responds from the read loop. With no client connected yet, the WS
+    //    sits idle modulo pings.
     Ok(Connection {
         ws,
         last_recv: Instant::now(),
     })
 }
 
-/// Build a rustls `ClientConfig` with cert verification disabled. Suitable
-/// for the KVM relay since USB is point-to-point and the pairing token
-/// is the actual authenticator.
-fn rustls_client_config_insecure() -> ClientConfig {
+/// Hash the relay's certificate and hold it to `pin`. `None` means nothing is
+/// pinned yet (first connection since the user allowed the device): any
+/// certificate passes, and the returned hash is what gets pinned.
+fn check_pin(pin: Option<&[u8; 32]>, cert_der: &[u8]) -> Result<[u8; 32], TransportError> {
+    let seen: [u8; 32] = ring::digest::digest(&ring::digest::SHA256, cert_der)
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 is 32 bytes");
+    match pin {
+        Some(pin) if *pin != seen => Err(TransportError::RelayChanged),
+        _ => Ok(seen),
+    }
+}
+
+/// A rustls `ClientConfig` for the relay's self-signed certificate: see
+/// [`SelfSignedRelay`].
+fn rustls_client_config() -> ClientConfig {
     let provider = rustls::crypto::ring::default_provider();
+    let algorithms = provider.signature_verification_algorithms;
     let _ = provider.install_default(); // idempotent; ignore "already installed"
 
     let roots = RootCertStore::empty();
@@ -303,14 +332,19 @@ fn rustls_client_config_insecure() -> ClientConfig {
         .with_no_client_auth();
     config
         .dangerous()
-        .set_certificate_verifier(Arc::new(NoCertificateVerification));
+        .set_certificate_verifier(Arc::new(SelfSignedRelay(algorithms)));
     config
 }
 
+/// Accepts any certificate — the relay's is self-signed, and [`check_pin`]
+/// decides whether it's the one the user allowed — but really verifies the
+/// handshake signatures, so a peer can only present a certificate whose key it
+/// holds. Without that, a proxy could replay the relay's (public) certificate
+/// and pass the pin.
 #[derive(Debug)]
-struct NoCertificateVerification;
+struct SelfSignedRelay(WebPkiSupportedAlgorithms);
 
-impl ServerCertVerifier for NoCertificateVerification {
+impl ServerCertVerifier for SelfSignedRelay {
     fn verify_server_cert(
         &self,
         _end_entity: &CertificateDer<'_>,
@@ -324,70 +358,80 @@ impl ServerCertVerifier for NoCertificateVerification {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ECDSA_NISTP521_SHA512,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::ED25519,
-        ]
+        self.0.supported_schemes()
     }
 }
 
 fn map_http_status(status: u16) -> TransportError {
     match status {
-        401 => TransportError::Unauthorized,
         403 => TransportError::Forbidden,
         503 => TransportError::ServiceUnavailable,
         other => TransportError::UnexpectedStatus(other),
     }
 }
 
-/// Our `Hello.user_agent` — informational, like an HTTP User-Agent.
+/// Our `Capabilities.user_agent` — informational, like an HTTP User-Agent.
 pub const USER_AGENT: &str = concat!("tinypipe/", env!("CARGO_PKG_VERSION"));
 
-/// Build the agent-side Hello. We advertise the compressions we can decode:
-/// NONE, DEFLATE, ZSTD, and BROTLI.
-pub fn build_hello() -> Envelope {
-    codec::envelope_with(envelope::Message::Hello(Hello {
-        user_agent: USER_AGENT.to_string(),
-        supported_compressions: vec![
-            Compression::None as i32,
-            Compression::Deflate as i32,
-            Compression::Zstd as i32,
-            Compression::Brotli as i32,
-        ],
-        supported_features: vec![Feature::ClipboardV1 as i32, Feature::DragV1 as i32],
+/// What an `AgentHello` signature covers, ahead of the client's nonce.
+const HELLO_SIGNATURE_CONTEXT: &[u8] = b"tinypipe-agent-hello-v1";
+
+/// Build our reply to a client's hello: our capabilities — the compressions
+/// we can decode (NONE, DEFLATE, ZSTD, BROTLI) and our features — plus proof
+/// that we hold `seed`, the Ed25519 key this device's clients know us by.
+/// The proof signs the client's fresh `nonce`, so it's worthless on any other
+/// connection.
+pub fn build_agent_hello(seed: &[u8; 32], nonce: &[u8]) -> Envelope {
+    let key = Ed25519KeyPair::from_seed_unchecked(seed).expect("any 32 bytes are an Ed25519 seed");
+    // Never sign something an eavesdropper could replay: a short or missing
+    // nonce gets no signature, and the client drops the bridge.
+    let signature = if nonce.len() == 32 {
+        key.sign(&[HELLO_SIGNATURE_CONTEXT, nonce].concat())
+            .as_ref()
+            .to_vec()
+    } else {
+        Vec::new()
+    };
+    codec::envelope_with(envelope::Message::AgentHello(AgentHello {
+        capabilities: Some(Capabilities {
+            user_agent: USER_AGENT.to_string(),
+            supported_compressions: vec![
+                Compression::None as i32,
+                Compression::Deflate as i32,
+                Compression::Zstd as i32,
+                Compression::Brotli as i32,
+            ],
+            supported_features: vec![Feature::ClipboardV1 as i32, Feature::DragV1 as i32],
+        }),
+        public_key: key.public_key().as_ref().to_vec(),
+        signature,
     }))
 }
 
-/// Decode the peer's `Hello` into a [`PeerCapabilities`]. Unknown enum values
-/// are skipped (proto3 semantics); NONE is force-included as the mandatory
-/// identity floor. The session adopts these fresh on every inbound Hello.
-pub fn parse_peer_hello(hello: Hello) -> PeerCapabilities {
-    let mut compressions: Vec<Compression> = hello
+/// Decode the peer's `Capabilities` into a [`PeerCapabilities`]. Unknown enum
+/// values are skipped (proto3 semantics); NONE is force-included as the
+/// mandatory identity floor. The session adopts these fresh on every inbound
+/// hello.
+pub fn parse_peer_capabilities(caps: Option<Capabilities>) -> PeerCapabilities {
+    let caps = caps.unwrap_or_default();
+    let mut compressions: Vec<Compression> = caps
         .supported_compressions
         .into_iter()
         .filter_map(|i| Compression::try_from(i).ok())
@@ -396,7 +440,7 @@ pub fn parse_peer_hello(hello: Hello) -> PeerCapabilities {
     if !compressions.contains(&Compression::None) {
         compressions.push(Compression::None);
     }
-    let features: Vec<Feature> = hello
+    let features: Vec<Feature> = caps
         .supported_features
         .into_iter()
         .filter_map(|i| Feature::try_from(i).ok())
@@ -414,23 +458,7 @@ mod tests {
     use tokio::io::DuplexStream;
 
     #[test]
-    fn token_to_header_groups_in_fives_and_six() {
-        let token = [0xAAu8; 32];
-        let header = token_to_header(&token);
-        // 32 bytes → 52 base32 chars → 5+5+5+5+5+5+5+5+5+5+2? Actually 52/5 = 10
-        // groups of 5 (50 chars) + 2 leftover → 10 hyphens but the last chunk
-        // is 2 chars, so 11 chunks total.
-        let parts: Vec<&str> = header.split('-').collect();
-        assert!(parts.len() >= 10);
-        // All chars are A-Z, 2-7.
-        assert!(header
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c == '-' || c.is_ascii_digit()));
-    }
-
-    #[test]
     fn map_http_status_routes_typed_errors() {
-        assert!(matches!(map_http_status(401), TransportError::Unauthorized));
         assert!(matches!(map_http_status(403), TransportError::Forbidden));
         assert!(matches!(
             map_http_status(503),
@@ -443,56 +471,79 @@ mod tests {
     }
 
     #[test]
-    fn build_hello_advertises_features_and_codecs() {
-        let env = build_hello();
+    fn build_agent_hello_signs_the_client_nonce() {
+        use ring::signature::{UnparsedPublicKey, ED25519};
+
+        let seed = [7u8; 32];
+        let nonce = [9u8; 32];
+        let env = build_agent_hello(&seed, &nonce);
         assert_eq!(env.version, 1);
-        match env.message.as_ref().unwrap() {
-            envelope::Message::Hello(h) => {
-                assert!(!h.user_agent.is_empty());
-                assert!(h
-                    .supported_features
-                    .contains(&(Feature::ClipboardV1 as i32)));
-                // Files can arrive by drag as well as by clipboard.
-                assert!(h.supported_features.contains(&(Feature::DragV1 as i32)));
-                // NONE compression is mandatory; we also advertise the rest.
-                assert!(h
-                    .supported_compressions
-                    .contains(&(Compression::None as i32)));
-                assert!(h
-                    .supported_compressions
-                    .contains(&(Compression::Zstd as i32)));
-                assert!(h
-                    .supported_compressions
-                    .contains(&(Compression::Brotli as i32)));
-            }
-            _ => panic!("expected Hello envelope"),
+        let Some(envelope::Message::AgentHello(h)) = env.message else {
+            panic!("expected AgentHello envelope");
+        };
+        let caps = h.capabilities.unwrap();
+        assert!(!caps.user_agent.is_empty());
+        // Files can arrive by drag as well as by clipboard.
+        assert!(caps
+            .supported_features
+            .contains(&(Feature::ClipboardV1 as i32)));
+        assert!(caps.supported_features.contains(&(Feature::DragV1 as i32)));
+        // NONE compression is mandatory; we also advertise the rest.
+        for c in [Compression::None, Compression::Zstd, Compression::Brotli] {
+            assert!(caps.supported_compressions.contains(&(c as i32)));
         }
+
+        let key = UnparsedPublicKey::new(&ED25519, &h.public_key);
+        let signed = |n: &[u8]| [HELLO_SIGNATURE_CONTEXT, n].concat();
+        assert!(key.verify(&signed(&nonce), &h.signature).is_ok());
+        // Bound to this nonce: useless for answering any other ClientHello.
+        assert!(key.verify(&signed(&[8u8; 32]), &h.signature).is_err());
+
+        // Same seed, same identity; no nonce, no signature.
+        let Some(envelope::Message::AgentHello(bare)) = build_agent_hello(&seed, &[]).message
+        else {
+            panic!("expected AgentHello envelope");
+        };
+        assert_eq!(bare.public_key, h.public_key);
+        assert!(bare.signature.is_empty());
     }
 
     #[test]
-    fn parse_peer_hello_happy_path() {
-        let hello = Hello {
+    fn check_pin_accepts_first_use_and_the_pinned_cert_only() {
+        let pin = check_pin(None, b"relay cert").unwrap();
+        assert_eq!(check_pin(Some(&pin), b"relay cert").unwrap(), pin);
+        assert!(matches!(
+            check_pin(Some(&pin), b"some other cert"),
+            Err(TransportError::RelayChanged)
+        ));
+    }
+
+    #[test]
+    fn parse_peer_capabilities_happy_path() {
+        let caps = parse_peer_capabilities(Some(Capabilities {
             user_agent: "regi/1.2".into(),
             supported_compressions: vec![Compression::None as i32, Compression::Deflate as i32],
             supported_features: vec![Feature::ClipboardV1 as i32],
-        };
-        let caps = parse_peer_hello(hello);
+        }));
         assert!(caps.supports_feature(Feature::ClipboardV1));
         assert!(caps.compressions.contains(&Compression::None));
         assert!(caps.compressions.contains(&Compression::Deflate));
     }
 
     #[test]
-    fn parse_peer_hello_injects_none_compression() {
+    fn parse_peer_capabilities_injects_none_compression() {
         // Spec-compliant senders always advertise NONE; defensive coding
-        // injects it anyway if the sender forgot.
-        let hello = Hello {
+        // injects it anyway if the sender forgot — or sent no capabilities.
+        let caps = parse_peer_capabilities(Some(Capabilities {
             user_agent: String::new(),
             supported_compressions: vec![Compression::Deflate as i32],
             supported_features: vec![],
-        };
-        let caps = parse_peer_hello(hello);
+        }));
         assert!(caps.compressions.contains(&Compression::None));
+        assert_eq!(
+            parse_peer_capabilities(None).compressions,
+            vec![Compression::None]
+        );
     }
 
     #[tokio::test]

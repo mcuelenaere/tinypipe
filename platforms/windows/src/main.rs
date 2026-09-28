@@ -15,9 +15,6 @@ mod discovery;
 mod windows_impl;
 
 #[cfg(target_os = "windows")]
-mod pair_window;
-
-#[cfg(target_os = "windows")]
 mod settings_window;
 
 fn main() -> anyhow::Result<()> {

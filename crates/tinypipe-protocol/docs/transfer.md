@@ -5,7 +5,8 @@ single per-message rule (those live as comments on [`../proto/agent.proto`](../p
 the offer→stream shape both features share, how compression is negotiated, how
 flow control works, and the drag-and-drop lifecycle.
 
-Two features share one transport, each gated by a `Feature` bit in `Hello`:
+Two features share one transport, each gated by a `Feature` bit in the hellos'
+`Capabilities`:
 
 - **`FEATURE_CLIPBOARD_V1`** — clipboard sync, announced with `ClipboardOffer`.
 - **`FEATURE_DRAG_V1`** — drag-and-drop, announced with `DragOffer` and ended
@@ -13,7 +14,7 @@ Two features share one transport, each gated by a `Feature` bit in `Hello`:
 
 Both carry the same `Payload`, and both pull bytes over the same streaming
 layer. A receiver MUST NOT send a message gated by a feature the peer's latest
-`Hello` did not advertise.
+hello did not advertise.
 
 ## Payload and representations
 
@@ -72,7 +73,7 @@ sender   → StreamClose{ stream_id, status = COMPLETE | … }
 ## Compression negotiation
 
 The algorithms are `NONE`, `DEFLATE` (raw RFC 1951), `ZSTD` (RFC 8878), and
-`BROTLI` (RFC 7932). `Hello.supported_compressions` lists the algorithms a side
+`BROTLI` (RFC 7932). `Capabilities.supported_compressions` lists the algorithms a side
 can **decode**; a sender then picks the best **mutually-supported** one per
 representation, skipping compression for already-compressed content (e.g.
 `image/png`). Every endpoint MUST support `NONE` and SHOULD support `DEFLATE`;
@@ -155,8 +156,8 @@ host_bridge transfer.
 
 ## Hello reset
 
-Receiving a `Hello` **resets all per-connection state** — in-flight streams,
-outstanding offers, and the peer's negotiated compressions/features — and
-re-adopts the values from the new `Hello`. The relay never signals
-connect/disconnect, so a fresh `Hello` means a fresh peer (the client
-reconnected). `user_agent` is informational only.
+Receiving a hello (`ClientHello` or `AgentHello`) **resets all per-connection
+state** — in-flight streams, outstanding offers, and the peer's negotiated
+compressions/features — and re-adopts the peer's `capabilities`. The relay
+never signals connect/disconnect, so on a bridge a fresh `ClientHello` means a
+fresh peer (the client reconnected). `user_agent` is informational only.

@@ -33,7 +33,7 @@ pub fn run() -> Result<()> {
     let candidates_rx = discovery::start_browser();
     // Start the Rust agent. The Agent owns its own worker thread; we just
     // poll its state from the UI thread's 500 ms timer. Wrap in Rc so the
-    // pair / settings sub-windows can share a reference. `start_with`
+    // settings sub-window can share a reference. `start_with`
     // takes the candidate receiver — without this the supervisor would
     // sit in Absent forever.
     *app.agent.borrow_mut() = Some(Rc::new(Agent::start_with(
@@ -76,12 +76,13 @@ pub struct TinypipeApp {
     // (hover the icon to see them) — nwg::MenuItem doesn't support
     // runtime text changes, so a "Status: foo" menu row would freeze
     // on whatever it was created with.
-    #[nwg_control(parent: tray_menu, text: "Pair…")]
-    #[nwg_events(OnMenuItemSelected: [TinypipeApp::open_pair])]
-    pair_item: nwg::MenuItem,
+    /// The way back after "Don't Allow": allow the waiting device.
+    #[nwg_control(parent: tray_menu, text: "Connect to KVM device")]
+    #[nwg_events(OnMenuItemSelected: [TinypipeApp::connect_device])]
+    connect_item: nwg::MenuItem,
 
-    #[nwg_control(parent: tray_menu, text: "Forget token")]
-    #[nwg_events(OnMenuItemSelected: [TinypipeApp::forget_token])]
+    #[nwg_control(parent: tray_menu, text: "Forget this device")]
+    #[nwg_events(OnMenuItemSelected: [TinypipeApp::forget_device])]
     forget_item: nwg::MenuItem,
 
     #[nwg_control(parent: tray_menu, text: "Settings…")]
@@ -108,6 +109,11 @@ pub struct TinypipeApp {
     /// 500 ms poll keeps firing while it's open — without this, the same drop
     /// would stack up a second dialog behind the first.
     prompting_destination: Cell<bool>,
+
+    /// The device we last saw waiting for approval. The allow prompt shows
+    /// once per edge into `Pairing` (or per new device), so "Don't Allow"
+    /// sticks until the device is forgotten or tinypipe restarts.
+    last_pairing: RefCell<Option<String>>,
 }
 
 impl TinypipeApp {
@@ -124,7 +130,7 @@ impl TinypipeApp {
         self.tray.set_tip(&status_tip(&state));
 
         // Surface state-appropriate actions in the menu.
-        self.pair_item
+        self.connect_item
             .set_enabled(state.kind == AgentStateKind::Pairing);
         self.forget_item
             .set_enabled(state.kind == AgentStateKind::Authenticated);
@@ -134,6 +140,48 @@ impl TinypipeApp {
         if let Some(drop) = state.pending_destination.as_ref() {
             self.ask_drop_destination(drop, agent);
         }
+
+        // A device started waiting for approval. Record it before asking:
+        // the modal pumps messages, so this poll re-enters while it's up.
+        let pairing = (state.kind == AgentStateKind::Pairing).then(|| state.device_serial.clone());
+        let is_new = pairing.is_some() && *self.last_pairing.borrow() != pairing;
+        *self.last_pairing.borrow_mut() = pairing;
+        if is_new {
+            self.ask_allow_device(&state, agent);
+        }
+    }
+
+    /// Ask whether the device in `state` may connect, and allow it on "Yes".
+    /// "No" does nothing — the tray's "Connect to KVM device" is the way back.
+    ///
+    /// ponytail: nwg's MessageBoxW passes no MB_SETFOREGROUND, so the box can
+    /// open behind other windows; call MessageBoxW through the `windows`
+    /// crate's Win32_UI_WindowsAndMessaging feature if that bites.
+    fn ask_allow_device(&self, state: &AgentStateView, agent: &Agent) {
+        let content = format!("{}\n\nAllow it to connect?", device_details(state));
+        let params = nwg::MessageParams {
+            title: "tinypipe — allow KVM device?",
+            content: &content,
+            buttons: nwg::MessageButtons::YesNo,
+            icons: nwg::MessageIcons::Question,
+        };
+        if nwg::modal_message(&self.window, &params) != nwg::MessageChoice::Yes {
+            return;
+        }
+        if let Err(e) = agent.allow_device(&state.device_serial) {
+            warn!(error = %e, "allowing the device failed");
+            self.show_error("tinypipe — allow KVM device", &e);
+        }
+    }
+
+    fn show_error(&self, title: &str, e: &dyn std::fmt::Display) {
+        let params = nwg::MessageParams {
+            title,
+            content: &format!("{e}"),
+            buttons: nwg::MessageButtons::Ok,
+            icons: nwg::MessageIcons::Warning,
+        };
+        nwg::modal_message(&self.window, &params);
     }
 
     /// Ask for a folder for `drop`, then answer the agent. A plain dialog every
@@ -185,29 +233,27 @@ impl TinypipeApp {
         }
     }
 
-    fn open_pair(&self) {
-        if let Some(agent) = self.agent.borrow().as_ref() {
-            crate::pair_window::show(Rc::clone(agent));
-        }
-    }
-
     fn open_settings(&self) {
         if let Some(agent) = self.agent.borrow().as_ref() {
             crate::settings_window::show(Rc::clone(agent));
         }
     }
 
-    fn forget_token(&self) {
+    fn connect_device(&self) {
         if let Some(agent) = self.agent.borrow().as_ref() {
-            if let Err(e) = agent.forget_token() {
-                warn!(error = %e, "forget_token failed");
-                let params = nwg::MessageParams {
-                    title: "tinypipe — forget token",
-                    content: &format!("{e}"),
-                    buttons: nwg::MessageButtons::Ok,
-                    icons: nwg::MessageIcons::Warning,
-                };
-                nwg::modal_message(&self.window, &params);
+            if let Err(e) = agent.allow_device(&agent.state().device_serial) {
+                warn!(error = %e, "allow_device failed");
+                self.show_error("tinypipe — connect to KVM device", &e);
+            }
+        }
+        self.refresh();
+    }
+
+    fn forget_device(&self) {
+        if let Some(agent) = self.agent.borrow().as_ref() {
+            if let Err(e) = agent.forget_device() {
+                warn!(error = %e, "forget_device failed");
+                self.show_error("tinypipe — forget device", &e);
             }
         }
         self.refresh();
@@ -221,7 +267,7 @@ impl TinypipeApp {
 fn status_label(state: &AgentStateView) -> &'static str {
     match state.kind {
         AgentStateKind::Absent => "KVM device not detected",
-        AgentStateKind::Pairing => "Waiting for pairing",
+        AgentStateKind::Pairing => "Waiting for approval",
         AgentStateKind::Connecting => "Connecting…",
         AgentStateKind::Authenticated => "Connected",
         AgentStateKind::Transient => "Reconnecting…",
@@ -230,4 +276,27 @@ fn status_label(state: &AgentStateView) -> &'static str {
 
 fn status_tip(state: &AgentStateView) -> String {
     format!("tinypipe — {}", status_label(state))
+}
+
+/// What we know about the device, so the user can tell it's theirs.
+fn device_details(state: &AgentStateView) -> String {
+    let mut lines = vec![
+        "tinypipe found a KVM device:".to_string(),
+        format!("ID: {}", state.device_serial),
+    ];
+    if let Some(mac) = &state.device_mac {
+        lines.push(format!("MAC: {mac}"));
+    }
+    if !state.device_interface.is_empty() {
+        lines.push(format!("Interface: {}", state.device_interface));
+    }
+    // Why we're asking again, e.g. the device's identity changed.
+    if let Some(note) = &state.last_message {
+        lines.push(format!("\n{note}"));
+    }
+    lines.push(
+        "\nIts remote user will be able to share this computer's clipboard and drop files onto it."
+            .into(),
+    );
+    lines.join("\n")
 }

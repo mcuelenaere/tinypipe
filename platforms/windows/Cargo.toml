@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "tinypipe agent for Windows: Win32 tray + pair / settings dialogs."
+description = "tinypipe agent for Windows: Win32 tray + allow prompt / settings dialogs."
 # Embeds the app icon into the .exe (no-op when not targeting Windows).
 build = "build.rs"
 

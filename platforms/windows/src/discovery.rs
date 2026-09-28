@@ -209,6 +209,9 @@ fn handle_added(info: &DeviceInformation, tx: &mpsc::Sender<Candidate>) -> WinRe
         peer,
         device_id,
         tcp_port: port,
+        // Interface names aren't resolved on Windows yet (see the README);
+        // the allow prompt just leaves the line out.
+        interface: String::new(),
     };
     debug!(
         scope_id = candidate.scope_id,

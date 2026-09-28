@@ -1,6 +1,6 @@
 //
 //  SettingsWindow.swift
-//  Small pane for v1 preferences: autostart toggle, device info, forget-token
+//  Small pane for v1 preferences: autostart toggle, device info, forget-device
 //  button, where dropped files land, and a debug-logs toggle under Advanced.
 //
 
@@ -50,8 +50,8 @@ struct SettingsWindow: View {
             }
 
             Section("Pairing") {
-                Button("Forget pairing token") {
-                    if let err = agent.forgetToken() {
+                Button("Forget this device") {
+                    if let err = agent.forgetDevice() {
                         errorMessage = err
                     } else {
                         errorMessage = nil

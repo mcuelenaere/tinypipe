@@ -23,8 +23,9 @@ A *tiny pipe through USB.* The agent is single-purpose — clipboard bytes only,
 ```
 
 - **Discovery**: the KVM device advertises `_tinypipe-relay._tcp.local` via mDNS on its USB-Ethernet interface. The agent browses and resolves a link-local IPv6 address.
-- **Transport**: WebSocket over TLS over CDC-NCM (a virtual Ethernet device the KVM exposes through USB). A bearer token, persisted in the OS keychain, authenticates the agent at the WS upgrade. The KVM never decodes the application bytes — it forwards them verbatim onto a WebRTC data channel.
-- **Protocol**: framed proto3 envelopes — `Hello` handshake, then `ClipboardOfferV1` / `RequestV1` / `ResponseV1` with deflate compression and inline-vs-fetch payloads.
+- **Transport**: WebSocket over TLS over CDC-NCM (a virtual Ethernet device the KVM exposes through USB). The KVM never decodes the application bytes — it forwards them verbatim onto a WebRTC data channel, one per agent.
+- **Pairing**: nothing to type. The first time a KVM device shows up, tinypipe asks whether to allow it (like macOS's "Allow accessory to connect?") and pins its TLS certificate. The KVM client asks its operator whether to accept the agent, which proves its identity by signing the client's nonce with a per-device key kept in the OS keychain.
+- **Protocol**: framed proto3 envelopes — `ClientHello` / `AgentHello` handshake, then `ClipboardOffer` / `DragOffer` with inline small payloads and a shared streaming layer for the rest.
 
 Full spec lives in [`crates/tinypipe-protocol/`](crates/tinypipe-protocol/).
 
@@ -41,8 +42,8 @@ The agent is device-agnostic: it speaks mDNS, WSS, and the envelope protocol, no
 
 | Crate                                                   | Role                                                                                                                                          |
 | ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`crates/tinypipe-protocol`](crates/tinypipe-protocol/) | Wire protocol — proto3 schema, generated Rust bindings, token format, compression, MIME helpers. **Authoritative for the protocol.**          |
-| [`crates/tinypipe-core`](crates/tinypipe-core/)         | Agent runtime — mDNS discovery, TLS+WS transport, clipboard offer/request state machine, OS clipboard bridge, keychain token, autostart.      |
+| [`crates/tinypipe-protocol`](crates/tinypipe-protocol/) | Wire protocol — proto3 schema, generated Rust bindings, compression, MIME helpers. **Authoritative for the protocol.**                        |
+| [`crates/tinypipe-core`](crates/tinypipe-core/)         | Agent runtime — mDNS discovery, TLS+WS transport, clipboard offer/request state machine, OS clipboard bridge, per-device keys, autostart.     |
 | [`platforms/macos`](platforms/macos/)                   | SwiftUI menu-bar app driven by `tinypipe-core` via [swift-bridge](https://github.com/chinedufn/swift-bridge) FFI.                             |
 | [`platforms/linux`](platforms/linux/)                   | GTK4 windows + pure-Rust StatusNotifierItem (`ksni`) tray agent.                                                                              |
 | [`platforms/windows`](platforms/windows/)               | Win32 tray agent on `native-windows-gui`.                                                                                                     |

@@ -36,7 +36,7 @@ use ksni::menu::StandardItem;
 use ksni::{Icon, MenuItem, ToolTip};
 use tracing::{debug, info, warn};
 
-use tinypipe_core::{Agent, AgentStateKind, KeyringStore, PendingDrop};
+use tinypipe_core::{Agent, AgentStateKind, AgentStateView, KeyringStore, PendingDrop};
 
 use crate::discovery;
 
@@ -67,7 +67,8 @@ pub fn run() -> Result<()> {
 /// thread. The `Agent` lives behind an `Rc` on the GTK thread, so tray
 /// callbacks only signal intent — they never touch the agent directly.
 enum MenuAction {
-    Pair,
+    /// Allow the waiting device — the way back after "Don't Allow".
+    Connect,
     Settings,
     Forget,
     Quit,
@@ -120,14 +121,14 @@ impl ksni::Tray for TinypipeTray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         vec![
             StandardItem {
-                label: "Pair…".into(),
+                label: "Connect to KVM device".into(),
                 enabled: self.state == AgentStateKind::Pairing,
-                activate: Box::new(|t: &mut Self| t.send(MenuAction::Pair)),
+                activate: Box::new(|t: &mut Self| t.send(MenuAction::Connect)),
                 ..Default::default()
             }
             .into(),
             StandardItem {
-                label: "Forget token".into(),
+                label: "Forget this device".into(),
                 enabled: self.state == AgentStateKind::Authenticated,
                 activate: Box::new(|t: &mut Self| t.send(MenuAction::Forget)),
                 ..Default::default()
@@ -199,15 +200,18 @@ fn setup(app: &Application) -> Result<()> {
         let _hold = hold;
         while let Ok(action) = action_rx.recv().await {
             match action {
-                MenuAction::Pair => {
-                    crate::pair_window::show(&app_for_actions, Rc::clone(&agent_for_actions));
+                MenuAction::Connect => {
+                    let device_id = agent_for_actions.state().device_serial;
+                    if let Err(e) = agent_for_actions.allow_device(&device_id) {
+                        warn!(error = %e, "allow_device failed");
+                    }
                 }
                 MenuAction::Settings => {
                     crate::settings_window::show(&app_for_actions, Rc::clone(&agent_for_actions));
                 }
                 MenuAction::Forget => {
-                    if let Err(e) = agent_for_actions.forget_token() {
-                        warn!(error = %e, "forget_token failed");
+                    if let Err(e) = agent_for_actions.forget_device() {
+                        warn!(error = %e, "forget_device failed");
                     }
                 }
                 MenuAction::Quit => app_for_actions.quit(),
@@ -220,8 +224,18 @@ fn setup(app: &Application) -> Result<()> {
     // Handle::update re-renders the menu and re-emits DBus signals.
     let mut last_pushed: Option<AgentStateKind> = None;
     let prompting_destination = Rc::new(Cell::new(false));
+    // The device we last saw waiting for approval: ask once per edge into
+    // `Pairing` (or per new device), so "Don't Allow" sticks until the device
+    // is forgotten or tinypipe restarts.
+    let mut last_pairing: Option<String> = None;
     glib::timeout_add_local(Duration::from_millis(500), move || {
         let view = agent.state();
+
+        let pairing = (view.kind == AgentStateKind::Pairing).then(|| view.device_serial.clone());
+        if pairing.is_some() && pairing != last_pairing {
+            ask_allow_device(&agent, &view);
+        }
+        last_pairing = pairing;
 
         // A dropped drag is waiting to be told where its files go. Checked
         // before the tray early-return below, because a drop arrives without
@@ -294,6 +308,57 @@ fn ask_drop_destination(agent: &Rc<Agent>, prompting: &Rc<Cell<bool>>, drop: Pen
     );
 }
 
+/// Ask whether the device in `view` may connect, and allow it on "Allow".
+///
+/// `gtk4::AlertDialog` is asynchronous: this returns at once and the answer
+/// arrives in the callback; the poll's edge rule keeps it from asking twice.
+/// "Don't Allow" does nothing — the tray's "Connect to KVM device" item is the
+/// way back.
+fn ask_allow_device(agent: &Rc<Agent>, view: &AgentStateView) {
+    let device_id = view.device_serial.clone();
+    let dialog = gtk4::AlertDialog::builder()
+        .message("Allow KVM device to connect?")
+        .detail(device_details(view))
+        .buttons(["Don't Allow", "Allow"])
+        .cancel_button(0)
+        .default_button(1)
+        .build();
+    let agent = Rc::clone(agent);
+    // No parent: this is a tray-only app with no persistent window.
+    dialog.choose(
+        None::<&gtk4::Window>,
+        gtk4::gio::Cancellable::NONE,
+        move |choice| {
+            if matches!(choice, Ok(1)) {
+                if let Err(e) = agent.allow_device(&device_id) {
+                    warn!(error = %e, "allowing the device failed");
+                }
+            }
+        },
+    );
+}
+
+/// What we know about the device, so the user can tell it's theirs — and spot
+/// one answering over the wrong interface.
+fn device_details(view: &AgentStateView) -> String {
+    let mut lines = vec![format!("ID: {}", view.device_serial)];
+    if let Some(mac) = &view.device_mac {
+        lines.push(format!("MAC: {mac}"));
+    }
+    if !view.device_interface.is_empty() {
+        lines.push(format!("Interface: {}", view.device_interface));
+    }
+    // Why we're asking again, e.g. the device's identity changed.
+    if let Some(note) = &view.last_message {
+        lines.push(format!("\n{note}"));
+    }
+    lines.push(
+        "\nIts remote user will be able to share this computer's clipboard and drop files onto it."
+            .into(),
+    );
+    lines.join("\n")
+}
+
 /// Rough human-readable size for the folder prompt's title.
 fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -313,7 +378,7 @@ fn human_bytes(bytes: u64) -> String {
 fn status_label(kind: &AgentStateKind) -> &'static str {
     match kind {
         AgentStateKind::Absent => "KVM device not detected",
-        AgentStateKind::Pairing => "Waiting for pairing",
+        AgentStateKind::Pairing => "Waiting for approval",
         AgentStateKind::Connecting => "Connecting…",
         AgentStateKind::Authenticated => "Connected",
         AgentStateKind::Transient => "Reconnecting…",

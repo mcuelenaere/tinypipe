@@ -24,7 +24,7 @@ syntax = "proto3";
 package tinypipe.v1;
 
 // Compression algorithm for a representation's bytes (inline or streamed).
-// Negotiated: each side advertises in `Hello.supported_compressions` what it
+// Negotiated: each side advertises in `Capabilities.supported_compressions` what it
 // can DECODE; a sender picks the best mutually-supported algorithm per
 // representation and stores already-incompressible data uncompressed. NONE and
 // DEFLATE are universal; ZSTD and BROTLI ride only when the peer advertises
@@ -52,7 +52,7 @@ enum Feature {
 message Envelope {
   uint32 version = 1;  // = 1 for v1
   oneof message {
-    Hello          hello           = 2;
+    ClientHello    client_hello    = 2;
     ClipboardOffer clipboard_offer = 3;
     DragOffer      drag_offer      = 4;
     DragEnd        drag_end        = 5;
@@ -60,23 +60,58 @@ message Envelope {
     StreamData     stream_data     = 7;
     StreamClose    stream_close    = 8;
     StreamCancel   stream_cancel   = 9;
+    AgentHello     agent_hello     = 10;
   }
 }
 
-// Hello is the first envelope each side sends. The handshake is
-// client-initiated: the client sends its Hello first; the agent MUST reply
-// with its own Hello on the same WS and MUST NOT send Hello on WS-open.
+// The handshake is client-initiated: the client sends a ClientHello first;
+// the agent MUST reply to every ClientHello with an AgentHello and MUST NOT
+// send one on WS-open. The relay forwards bytes opaquely and never signals
+// connect/disconnect; each agent gets its own bridge (see docs/transport.md),
+// so on a bridge a fresh ClientHello means a fresh peer (the client
+// reconnected).
 //
-// Receiving a Hello RESETS all per-connection state — in-flight streams,
+// Receiving either hello RESETS all per-connection state — in-flight streams,
 // outstanding offers, and the peer's negotiated compressions/features — and
-// re-adopts the values from this Hello. The relay forwards bytes opaquely and
-// never signals connect/disconnect, so a fresh Hello means a fresh peer (the
-// client reconnected). Senders MUST NOT use a compression or send a
-// feature-gated message the peer's latest Hello did not advertise.
-message Hello {
+// re-adopts the peer's `capabilities`. Senders MUST NOT use a compression or
+// send a feature-gated message the peer's latest hello did not advertise.
+
+// What an endpoint can do. Both hellos carry one.
+message Capabilities {
   string user_agent = 1;                            // informational only, like an HTTP User-Agent ("tinypipe/0.1", "regi/1.2")
   repeated Compression supported_compressions = 2;  // algorithms the sender can DECODE; MUST include COMPRESSION_NONE
   repeated Feature     supported_features     = 3;  // features the sender supports
+}
+
+// Client → agent, first on every bridge.
+message ClientHello {
+  Capabilities capabilities = 1;
+  // 32 fresh random bytes, new for every ClientHello. The agent signs them
+  // (see AgentHello.signature), which is what makes the agent's proof of
+  // identity worthless to replay on any other connection.
+  bytes nonce = 2;
+}
+
+// Agent → client, in reply to every ClientHello.
+//
+// The agent proves who it is: `signature` is the Ed25519 (RFC 8032) signature
+// of the ASCII bytes "tinypipe-agent-hello-v1" followed by the 32-byte `nonce`
+// of the ClientHello being answered, made with the key behind `public_key`.
+// Agents keep one key per KVM device, so a key identifies one agent install to
+// one device's clients.
+//
+// A client MUST verify `signature` against `public_key` and drop the bridge if
+// it doesn't verify. It then looks `public_key` up in the operator's allow
+// list: an allowed key proceeds; an unknown one is shown to the operator
+// ("new app wants to connect", with `user_agent` and a key fingerprint). Until
+// the operator allows it, the client ignores that agent's offers and sends
+// none. If the operator denies it, the client closes that bridge — the relay
+// then closes the agent's WS with code 4003 — and remembers the denial so a
+// reconnect doesn't ask again.
+message AgentHello {
+  Capabilities capabilities = 1;
+  bytes public_key = 2;  // 32-byte Ed25519 public key
+  bytes signature  = 3;  // 64 bytes; empty when the ClientHello's nonce wasn't 32 bytes (never sign a replayable value)
 }
 
 // Payload is the content of one clipboard event or one drag — a list of
