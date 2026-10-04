@@ -1,4 +1,4 @@
-//! tinypipe Linux binary. GTK4 tray + dialog windows driven by the shared
+//! tinypipe Linux binary. GTK4 tray + dialogs driven by the shared
 //! `tinypipe-core` `Agent`.
 //!
 //! The crate is built for Linux targets only. On non-Linux hosts the
@@ -13,9 +13,6 @@ mod discovery;
 
 #[cfg(target_os = "linux")]
 mod linux_impl;
-
-#[cfg(target_os = "linux")]
-mod pair_window;
 
 #[cfg(target_os = "linux")]
 mod settings_window;

@@ -39,9 +39,8 @@ platforms/windows/
 ├── Cargo.toml                # nwg dep is target.cfg(target_os="windows") gated
 ├── src/
 │   ├── main.rs               # entry: tracing init + #[cfg(target_os="windows")] dispatch
-│   ├── windows_impl.rs       # nwg-based tray + popup menu + 500ms agent state poll
-│   ├── pair_window.rs        # stub (will become a Win32 EDIT-control dialog)
-│   └── settings_window.rs    # stub (will become autostart checkbox + status)
+│   ├── windows_impl.rs       # nwg-based tray + popup menu + 500ms agent state poll + allow prompt
+│   └── settings_window.rs    # status read-out + autostart checkbox + forget-device
 └── README.md
 ```
 
@@ -69,5 +68,5 @@ OSS program once the repo is registered (`SIGNPATH_API_TOKEN` secret + the
 
 ## Open follow-ups
 
-- Real `pair_window.rs`: `nwg::TextInput` for the token + Submit, focused on open so the KVM web UI's "Type token to host" feature lands its keystrokes in the right place.
-- Real `settings_window.rs`: status read-out, autostart checkbox driving `agent.set_autostart`, "Forget pairing token" button.
+- Bring the allow prompt to the foreground: nwg's `modal_message` can't pass `MB_SETFOREGROUND`, so it may open behind other windows (see `ask_allow_device` in `windows_impl.rs`).
+- Resolve interface names in discovery, so the allow prompt can show which adapter the device was found on.

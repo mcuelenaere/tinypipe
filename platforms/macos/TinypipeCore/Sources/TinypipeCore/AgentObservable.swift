@@ -73,6 +73,11 @@ public final class AgentObservable {
 
     public private(set) var stateKind: AgentState = .absent
     public private(set) var deviceSerial: String = ""
+    /// The device's USB NIC MAC, for the allow prompt; empty when unknown.
+    public private(set) var deviceMac: String = ""
+    /// The interface the device was found on, for the allow prompt; empty
+    /// when unknown.
+    public private(set) var deviceInterface: String = ""
     public private(set) var lastMessage: String = ""
     public private(set) var autostartEnabled: Bool = false
 
@@ -84,6 +89,12 @@ public final class AgentObservable {
     /// applies. The app layer installs this to present a folder picker; the
     /// silent remembered-folder path never invokes it.
     @ObservationIgnored public var pendingDropHandler: ((PendingDrop) -> Void)?
+
+    /// Called with the device id when a device starts waiting for approval
+    /// (`.pairing` entered, or its device changed). Once per such edge, so a
+    /// "Don't Allow" sticks until the device is forgotten or the app restarts;
+    /// the app layer installs this to show the allow prompt.
+    @ObservationIgnored public var newDeviceHandler: ((String) -> Void)?
 
     /// UserDefaults key for the Settings → Advanced "Enable debug logs"
     /// toggle. `Bool` (missing key == `false`). Exposed publicly so
@@ -151,7 +162,7 @@ public final class AgentObservable {
     public var statusLabel: String {
         switch stateKind {
         case .absent: return "KVM device not detected"
-        case .pairing: return "Waiting for pairing"
+        case .pairing: return "Waiting for approval"
         case .connecting: return "Connecting…"
         case .authenticated: return "Connected"
         case .transient: return lastMessage.isEmpty ? "Reconnecting…" : lastMessage
@@ -171,20 +182,22 @@ public final class AgentObservable {
 
     // MARK: - Actions
 
-    /// Persist a base32 pairing token to the OS keychain. Returns `nil` on
-    /// success or an error message on failure. The next supervisor state
-    /// change (typically Pairing → Connecting → Authenticated) lands via
-    /// the observer thread; we still take an immediate snapshot so the UI
-    /// reflects any error in `lastMessage` synchronously.
-    public func submitToken(_ base32: String) -> String? {
-        let err = handle.submitToken(base32).toString()
+    /// Allow `deviceId` to connect — the prompt's answer, or the menu's
+    /// fallback after "Don't Allow". Returns `nil` on success or an error
+    /// message. The following state changes (Pairing → Connecting → …) land
+    /// via the observer thread; we still snapshot immediately.
+    @discardableResult
+    public func allowDevice(_ deviceId: String) -> String? {
+        let err = handle.allowDevice(deviceId).toString()
         refresh()
         return err.isEmpty ? nil : err
     }
 
+    /// Forget the current device and disconnect from it. It becomes a new
+    /// device again, so it gets the allow prompt again.
     @discardableResult
-    public func forgetToken() -> String? {
-        let err = handle.forgetToken().toString()
+    public func forgetDevice() -> String? {
+        let err = handle.forgetDevice().toString()
         refresh()
         return err.isEmpty ? nil : err
     }
@@ -322,7 +335,7 @@ public final class AgentObservable {
 
     // MARK: - Internal
 
-    /// Pull all four observable fields from the Rust side in one go.
+    /// Pull the observable fields from the Rust side in one go.
     /// Called from the main actor (init + post-action snapshots + observer
     /// wakeups dispatched back via `DispatchQueue.main.async`).
     private func refresh() {
@@ -330,8 +343,11 @@ public final class AgentObservable {
         let newKind = AgentState(rawValue: kind) ?? .unknown
         let wasAuthenticated = (stateKind == .authenticated)
         let isAuthenticated = (newKind == .authenticated)
+        let previouslyPairing = stateKind == .pairing ? deviceSerial : nil
         stateKind = newKind
         deviceSerial = handle.deviceSerial().toString()
+        deviceMac = handle.deviceMac().toString()
+        deviceInterface = handle.deviceInterface().toString()
         lastMessage = handle.lastMessage().toString()
         autostartEnabled = handle.isAutostartEnabled()
 
@@ -356,6 +372,12 @@ public final class AgentObservable {
             discovery.cancel()
         } else if !isAuthenticated && wasAuthenticated {
             discovery.start()
+        }
+
+        // Last, since the prompt runs modally: a device just started waiting
+        // for approval. Re-entrant refreshes while it's up see no new edge.
+        if newKind == .pairing, !deviceSerial.isEmpty, deviceSerial != previouslyPairing {
+            newDeviceHandler?(deviceSerial)
         }
     }
 

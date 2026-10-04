@@ -8,11 +8,16 @@
 //! The supervisor drives the connect-loop state machine:
 //!
 //! ```text
-//! Disconnected ──▶ Discovering ──▶ Connecting ──▶ Authenticated ──┐
-//!                        ▲              │                          │
-//!                        │              │                          │
-//!                        └── retry ─────┴─── 401 / 403 / 503 ──────┘
+//! Absent ──▶ Pairing ──▶ Connecting ──▶ Authenticated ──┐
+//!   ▲    (user allows)        │                        │
+//!   │                         │                        │
+//!   └──── retry ──────────────┴──── 403 / 503 / close ─┘
 //! ```
+//!
+//! `Pairing` is the one state that waits on the user: the device isn't allowed
+//! on this computer yet, and the platform UI asks. Allowing it creates this
+//! agent's Ed25519 key for the device; its clients recognise us by that key
+//! (see `AgentHello` in the protocol).
 //!
 //! ## State propagation — push, not poll
 //!
@@ -34,8 +39,8 @@
 //! ## Public surface
 //!
 //! The Swift / nwg / GTK4 platform UIs only consume [`Agent::state`] +
-//! the imperative methods ([`Agent::submit_token`], [`Agent::forget_token`],
-//! [`Agent::set_autostart`]) — plus the new [`Agent::wait_for_state`] /
+//! the imperative methods ([`Agent::allow_device`], [`Agent::forget_device`],
+//! [`Agent::set_autostart`]) — plus the [`Agent::wait_for_state`] /
 //! [`Agent::state_version`] / [`Agent::wake_state_waiters`] trio for
 //! push-driven UIs.
 
@@ -45,23 +50,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use ring::rand::{SecureRandom, SystemRandom};
 use thiserror::Error;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{info, trace, warn};
-
-use tinypipe_protocol::{decode_token, TokenError, TOKEN_LEN};
+use tracing::{debug, info, trace, warn};
 
 use tinypipe_protocol::v1::{envelope, stream_close, stream_open, Envelope, Feature};
 
 use crate::autostart;
 use crate::clip::{ClipDriver, StreamOpenOutcome};
 use crate::clipboard::ClipboardBridge;
-use crate::discovery::Candidate;
+use crate::discovery::{eui64_mac, valid_device_id, Candidate};
 use crate::drag::{ActiveDrag, DragDriver, DragEndOutcome, DragError, PendingDrop};
 use crate::progress::{StreamProgress, Transfers};
 use crate::secrets::{
-    KeyringStore, TokenStore, TokenStoreError, DEFAULT_SERVICE, PENDING_SERIAL_PLACEHOLDER,
+    pin_account, KeyringStore, TokenStore, TokenStoreError, DEFAULT_SERVICE, SEED_LEN,
 };
 use crate::stream::{Completed, PullReq, StreamEngine};
 use crate::transport::{self, ConnSink, Connection, TransportError};
@@ -72,8 +76,10 @@ pub enum AgentError {
     Keychain(#[from] TokenStoreError),
     #[error("autostart: {0}")]
     Autostart(#[from] crate::autostart::AutostartError),
-    #[error("decode token: {0}")]
-    DecodeToken(#[from] TokenError),
+    #[error("not a valid device id: {0:?}")]
+    InvalidDeviceId(String),
+    #[error("the system random number generator failed")]
+    Random,
     #[error("agent supervisor channel closed")]
     SupervisorGone,
     #[error("drag: {0}")]
@@ -89,11 +95,13 @@ pub enum AgentError {
 pub enum AgentStateKind {
     /// No KVM device detected on USB.
     Absent,
-    /// KVM device detected but no pairing token stored.
+    /// KVM device detected, waiting for the user to allow it on this computer
+    /// ([`Agent::allow_device`]). The platform UI asks when this is entered.
     Pairing,
-    /// Token present, attempting handshake.
+    /// Device allowed, attempting the connection.
     Connecting,
-    /// Authenticated — bidirectional clipboard sync is live.
+    /// Connected to the relay. Sync runs once a client accepts our
+    /// `AgentHello`.
     Authenticated,
     /// Last-attempt failure that's expected to clear on its own. Non-fatal.
     Transient,
@@ -102,9 +110,15 @@ pub enum AgentStateKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentStateView {
     pub kind: AgentStateKind,
-    /// Discovered device id, if any. Stable across reboots; used as the
-    /// keychain account.
+    /// Discovered device id, if any. Stable across reboots; keys the device's
+    /// keychain entries.
     pub device_serial: String,
+    /// The device's USB NIC MAC, when its link-local address encodes one —
+    /// shown in the allow prompt.
+    pub device_mac: Option<String>,
+    /// The local interface the device was found on (`en7`, `usb0`, …); empty
+    /// when the discovery backend can't tell. Shown in the allow prompt.
+    pub device_interface: String,
     /// Last non-fatal message — transient errors, etc.
     pub last_message: Option<String>,
     /// A drag was dropped on this machine and its files need somewhere to go.
@@ -128,6 +142,8 @@ impl Default for AgentStateView {
         Self {
             kind: AgentStateKind::Absent,
             device_serial: String::new(),
+            device_mac: None,
+            device_interface: String::new(),
             last_message: None,
             pending_destination: None,
             active_drags: Vec::new(),
@@ -238,11 +254,13 @@ impl StateHub {
 /// tokio runtime.
 #[derive(Debug)]
 enum AgentCommand {
-    SubmitToken {
-        token: [u8; TOKEN_LEN],
+    /// The user allowed this device (the prompt, or the menu fallback).
+    AllowDevice {
+        device_id: String,
         respond: oneshot::Sender<Result<(), AgentError>>,
     },
-    ForgetToken {
+    /// Forget the current device and drop its session.
+    ForgetDevice {
         respond: oneshot::Sender<Result<(), AgentError>>,
     },
     /// The platform answered a `pending_destination` prompt.
@@ -495,17 +513,16 @@ impl Agent {
             .map_err(|_| AgentError::SupervisorGone)
     }
 
-    /// Persist a base32 pairing token. If a device has been discovered, the
-    /// token is keyed by its `device_id`; otherwise it lands under the
-    /// `pending` placeholder and gets promoted to the real device_id on
-    /// the next successful discovery cycle.
-    pub fn submit_token(&self, base32: &str) -> Result<(), AgentError> {
-        let token: [u8; TOKEN_LEN] = decode_token(base32)?;
+    /// Allow `device_id` on this computer — the answer to a `Pairing` prompt,
+    /// or the menu's fallback after "Don't Allow". Creates this agent's key
+    /// for the device (idempotent: an already-allowed device keeps its key,
+    /// so its clients still recognise us), and the supervisor connects.
+    pub fn allow_device(&self, device_id: &str) -> Result<(), AgentError> {
         let (respond_tx, respond_rx) = oneshot::channel();
         self.inner
             .cmd_tx
-            .send(AgentCommand::SubmitToken {
-                token,
+            .send(AgentCommand::AllowDevice {
+                device_id: device_id.to_string(),
                 respond: respond_tx,
             })
             .map_err(|_| AgentError::SupervisorGone)?;
@@ -516,13 +533,14 @@ impl Agent {
             .map_err(|_| AgentError::SupervisorGone)?
     }
 
-    /// Clear the cached token. Forgets both the device-keyed entry (if any)
-    /// and the `pending` placeholder.
-    pub fn forget_token(&self) -> Result<(), AgentError> {
+    /// Forget the current device (`device_serial`): delete its key and relay
+    /// pin and drop the session. It's a new device again — the user is asked
+    /// again, and a later Allow creates a new key its clients must accept.
+    pub fn forget_device(&self) -> Result<(), AgentError> {
         let (respond_tx, respond_rx) = oneshot::channel();
         self.inner
             .cmd_tx
-            .send(AgentCommand::ForgetToken {
+            .send(AgentCommand::ForgetDevice {
                 respond: respond_tx,
             })
             .map_err(|_| AgentError::SupervisorGone)?;
@@ -581,11 +599,11 @@ fn init_default_tracing() {
 
 // ─── Supervisor ─────────────────────────────────────────────────────────────
 
-/// Top-level supervisor task: drives the Disconnected → Connecting →
+/// Top-level supervisor task: drives the Absent → Pairing → Connecting →
 /// Authenticated state machine, restarting from the top on any non-fatal
-/// failure. Candidate sourcing is push-based: a cached candidate from a
-/// prior pairing is tried first (one shot), and after that the supervisor
-/// blocks on the beacon channel for fresh device announcements.
+/// failure. Candidate sourcing is push-based: the supervisor blocks on the
+/// beacon channel for device announcements — except when it goes straight
+/// back to the device it was just on.
 async fn supervisor_loop(
     hub: Arc<StateHub>,
     transfers: Arc<Transfers>,
@@ -594,88 +612,94 @@ async fn supervisor_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<AgentCommand>,
     shutdown: Arc<AtomicBool>,
 ) {
+    // The device to return to without a beacon: it's still plugged in, but
+    // under mDNS the browser fires `Added` once per service, so no new
+    // Candidate would arrive for it.
+    let mut retained: Option<Candidate> = None;
+    // Why the next allow prompt is asking again, if there's a reason.
+    let mut note: Option<String> = None;
     loop {
         if shutdown.load(Ordering::Relaxed) {
             return;
         }
 
-        // Drain any commands enqueued before the supervisor got to them
-        // (e.g. `--token` was submitted while we were sleeping). The
-        // session-task loop also drains commands; we just need to keep them
-        // moving when no session is active.
+        // Drain any commands enqueued before the supervisor got to them.
+        // The session-task loop also drains commands; we just need to keep
+        // them moving when no session is active.
         while let Ok(cmd) = cmd_rx.try_recv() {
             handle_command_idle(cmd, &token_store, &hub);
         }
 
-        // 1. Wait for a beacon. The device beacons every 5 s, so a
-        //    freshly-plugged device lands here within one beacon period.
-        hub.update(|s| {
-            if s.kind != AgentStateKind::Pairing {
-                s.kind = AgentStateKind::Absent;
-            }
-        });
-        let candidate = match next_beacon(&mut beacon_rx, &mut cmd_rx, &token_store, &hub).await {
+        // 1. The device we were just on, or wait for a beacon. A freshly
+        //    plugged device lands here within about a second.
+        let candidate = match retained.take() {
             Some(c) => c,
-            None => return,
-        };
-
-        // 2. Promote pending-placeholder token if any, then look up the
-        //    token for this device_id. Keep the candidate in scope across
-        //    pairing retries — under mDNS the browser fires `Added` once
-        //    per service (correctly so), so we must NOT bounce back to
-        //    `next_beacon` after a pairing wait: no new Candidate would
-        //    arrive and we'd stall in Pairing indefinitely.
-        let token = 'tok: loop {
-            if shutdown.load(Ordering::Relaxed) {
-                return;
-            }
-            promote_pending_token(token_store.as_ref(), &candidate.device_id);
-            match token_store.load(&candidate.device_id) {
-                Ok(t) => break 'tok t,
-                Err(TokenStoreError::NotFound(_)) => {
-                    hub.update(|s| {
-                        s.kind = AgentStateKind::Pairing;
-                        s.device_serial = candidate.device_id.clone();
-                        s.last_message = None;
-                    });
-                    // Block on the command channel. Returns either when a
-                    // SubmitToken has populated the keychain (next loop
-                    // iteration's load() succeeds) or after a short
-                    // timeout — in which case we just loop and wait some
-                    // more in Pairing. No re-discovery needed.
-                    wait_for_token_or_timeout(&mut cmd_rx, &token_store, &hub, &candidate).await;
-                    continue 'tok;
-                }
-                Err(e) => {
-                    warn!(error = %e, "keychain load failed; backing off");
-                    hub.update(|s| {
-                        s.kind = AgentStateKind::Transient;
-                        s.last_message = Some(format!("keychain: {e}"));
-                    });
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue 'tok;
+            None => {
+                hub.update(|s| s.kind = AgentStateKind::Absent);
+                match next_beacon(&mut beacon_rx, &mut cmd_rx, &token_store, &hub).await {
+                    Some(c) => c,
+                    None => return,
                 }
             }
         };
 
-        // 3. Connect.
+        // 2. Wait until the user allows the device (its key seed exists).
+        let Some((candidate, seed)) = wait_until_allowed(
+            candidate,
+            note.take(),
+            &mut beacon_rx,
+            &mut cmd_rx,
+            &token_store,
+            &hub,
+        )
+        .await
+        else {
+            return;
+        };
+
+        // 3. Connect, holding the relay to the certificate pinned the first
+        //    time we reached it.
         hub.update(|s| {
             s.kind = AgentStateKind::Connecting;
-            s.device_serial = candidate.device_id.clone();
+            show_device(s, &candidate);
             s.last_message = None;
         });
-        let conn = match transport::open(&candidate, &token).await {
-            Ok(c) => c,
-            Err(TransportError::Unauthorized) => {
-                warn!(device_id = %candidate.device_id, "token rejected; clearing and surfacing Pairing");
-                let _ = token_store.forget(&candidate.device_id);
+        let pin_key = pin_account(&candidate.device_id);
+        let pin = match token_store.load(&pin_key) {
+            Ok(pin) => Some(pin),
+            Err(TokenStoreError::NotFound(_)) => None, // first connect: pin what answers
+            Err(e) => {
+                // Not "no pin" — connecting now would re-pin whatever answers.
+                warn!(error = %e, "keychain load failed; backing off");
                 hub.update(|s| {
-                    s.kind = AgentStateKind::Pairing;
-                    s.device_serial = candidate.device_id.clone();
-                    s.last_message = Some(
-                        "The KVM device rejected the pairing token. Re-pair via the web UI.".into(),
-                    );
+                    s.kind = AgentStateKind::Transient;
+                    s.last_message = Some(format!("keychain: {e}"));
                 });
+                if !wait_or_command(Duration::from_secs(5), &mut cmd_rx, &token_store, &hub).await {
+                    return;
+                }
+                retained = Some(candidate);
+                continue;
+            }
+        };
+        let pin_first_use = |cert_hash: &[u8; 32]| match token_store.store(&pin_key, cert_hash) {
+            Ok(()) => info!(device_id = %candidate.device_id, "pinned the relay certificate"),
+            Err(e) => {
+                warn!(error = %e, "couldn't pin the relay certificate; will retry on the next connect")
+            }
+        };
+        let conn = match transport::open(&candidate, pin.as_ref(), pin_first_use).await {
+            Ok(conn) => conn,
+            Err(TransportError::RelayChanged) => {
+                // A different device answering under this id, or something
+                // in the middle. Either way it's not what the user allowed:
+                // make it a new device and ask again.
+                warn!(device_id = %candidate.device_id, "relay certificate changed; forgetting the device");
+                if let Err(e) = forget_secrets(token_store.as_ref(), &candidate.device_id) {
+                    warn!(error = %e, "forgetting the changed device failed");
+                }
+                note = Some("This device's identity changed since you allowed it.".into());
+                retained = Some(candidate);
                 continue;
             }
             Err(TransportError::Forbidden) => {
@@ -701,13 +725,13 @@ async fn supervisor_loop(
 
         hub.update(|s| {
             s.kind = AgentStateKind::Authenticated;
-            s.device_serial = candidate.device_id.clone();
+            show_device(s, &candidate);
             s.last_message = None;
         });
 
         // 4. Hand off to the session task. It returns when the connection
         //    closes; we loop back to discover/connect.
-        match run_session(conn, &mut cmd_rx, &token_store, &hub, &transfers).await {
+        match run_session(conn, &seed, &mut cmd_rx, &token_store, &hub, &transfers).await {
             SessionExit::Shutdown => return,
             SessionExit::Reconnect => {
                 hub.update(|s| {
@@ -716,14 +740,21 @@ async fn supervisor_loop(
                 });
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            SessionExit::TokenInvalid => {
-                let _ = token_store.forget(&candidate.device_id);
+            // Straight back to `Pairing` for the same device.
+            SessionExit::Forgotten => retained = Some(candidate),
+            SessionExit::ClosedByClient => {
+                // The operator denied us, or removed us from their list. The
+                // client remembers, so retrying is cheap and silent — and it's
+                // how an "allow" they give later reaches us.
                 hub.update(|s| {
-                    s.kind = AgentStateKind::Pairing;
-                    s.device_serial = candidate.device_id.clone();
-                    s.last_message =
-                        Some("The KVM device rotated the token; please re-pair.".into());
+                    s.kind = AgentStateKind::Transient;
+                    s.last_message = Some("The KVM operator declined this connection.".into());
                 });
+                if !wait_or_command(Duration::from_secs(60), &mut cmd_rx, &token_store, &hub).await
+                {
+                    return;
+                }
+                retained = Some(candidate);
             }
             SessionExit::ClipboardSyncDisabled => {
                 hub.update(|s| {
@@ -736,8 +767,15 @@ async fn supervisor_loop(
     }
 }
 
+/// Point the view at `c` — everything the allow prompt shows about it.
+fn show_device(s: &mut AgentStateView, c: &Candidate) {
+    s.device_serial = c.device_id.clone();
+    s.device_mac = eui64_mac(&c.peer);
+    s.device_interface = c.interface.clone();
+}
+
 /// Block until either:
-/// - a device beacon arrives → return the candidate;
+/// - a device beacon with a valid `device_id` arrives → return the candidate;
 /// - a [`AgentCommand`] arrives → handle it idle-style and keep waiting;
 /// - the beacon channel closes → return `None` to signal supervisor shutdown.
 async fn next_beacon(
@@ -756,33 +794,90 @@ async fn next_beacon(
                 }
                 handle_command_idle(cmd, token_store, hub);
             }
-            c = beacon_rx.recv() => {
-                return c;
-            }
+            c = beacon_rx.recv() => match c {
+                Some(c) if !valid_device_id(&c.device_id) => {
+                    debug!(device_id = ?c.device_id, "ignoring beacon with an invalid device_id");
+                }
+                c => return c,
+            },
         }
     }
 }
 
-async fn wait_for_token_or_timeout(
+/// Wait in `Pairing` until the user allows the candidate's device: `Some` with
+/// its key seed once it has one, `None` once the agent shuts down. `note`
+/// explains the prompt when it's asking again.
+///
+/// A fresher beacon replaces the candidate — a replug brings a new scope id,
+/// and a different device must get its own prompt.
+async fn wait_until_allowed(
+    mut candidate: Candidate,
+    mut note: Option<String>,
+    beacon_rx: &mut mpsc::Receiver<Candidate>,
     cmd_rx: &mut mpsc::UnboundedReceiver<AgentCommand>,
     token_store: &Arc<dyn TokenStore + Send + Sync>,
     hub: &Arc<StateHub>,
-    candidate: &Candidate,
-) {
-    let deadline = tokio::time::sleep(Duration::from_secs(5));
+) -> Option<(Candidate, [u8; SEED_LEN])> {
+    loop {
+        match token_store.load(&candidate.device_id) {
+            Ok(seed) => return Some((candidate, seed)),
+            Err(TokenStoreError::NotFound(_)) => hub.update(|s| {
+                s.kind = AgentStateKind::Pairing;
+                show_device(s, &candidate);
+                s.last_message = note.clone();
+            }),
+            Err(e) => {
+                warn!(error = %e, "keychain load failed; backing off");
+                hub.update(|s| {
+                    s.kind = AgentStateKind::Transient;
+                    s.last_message = Some(format!("keychain: {e}"));
+                });
+                if !wait_or_command(Duration::from_secs(5), cmd_rx, token_store, hub).await {
+                    return None;
+                }
+                continue;
+            }
+        }
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => match cmd {
+                None | Some(AgentCommand::Shutdown) => return None,
+                Some(cmd) => handle_command_idle(cmd, token_store, hub),
+            },
+            c = beacon_rx.recv() => match c {
+                None => return None,
+                Some(c) if !valid_device_id(&c.device_id) => {
+                    debug!(device_id = ?c.device_id, "ignoring beacon with an invalid device_id");
+                }
+                Some(c) => {
+                    if c.device_id != candidate.device_id {
+                        note = None; // the reason was about the other device
+                    }
+                    candidate = c;
+                }
+            },
+        }
+    }
+}
+
+/// Sleep for `dur` while still serving commands: the UI's `allow_device` /
+/// `forget_device` block until answered, so a plain sleep would freeze it.
+/// `false` once the agent shuts down.
+async fn wait_or_command(
+    dur: Duration,
+    cmd_rx: &mut mpsc::UnboundedReceiver<AgentCommand>,
+    token_store: &Arc<dyn TokenStore + Send + Sync>,
+    hub: &Arc<StateHub>,
+) -> bool {
+    let deadline = tokio::time::sleep(dur);
     tokio::pin!(deadline);
     loop {
         tokio::select! {
-            _ = &mut deadline => return,
-            Some(cmd) = cmd_rx.recv() => {
-                handle_command_idle(cmd, token_store, hub);
-                // After SubmitToken the keystore now has it under either
-                // the device_id or the pending placeholder. Loop back to
-                // discovery, which promotes pending→device_id.
-                if token_store.load(&candidate.device_id).is_ok() {
-                    return;
-                }
-            }
+            _ = &mut deadline => return true,
+            cmd = cmd_rx.recv() => match cmd {
+                None | Some(AgentCommand::Shutdown) => return false,
+                Some(cmd) => handle_command_idle(cmd, token_store, hub),
+            },
         }
     }
 }
@@ -793,35 +888,12 @@ fn handle_command_idle(
     hub: &Arc<StateHub>,
 ) {
     match cmd {
-        AgentCommand::SubmitToken { token, respond } => {
-            let serial = hub.view().device_serial;
-            let key = if serial.is_empty() {
-                PENDING_SERIAL_PLACEHOLDER
-            } else {
-                serial.as_str()
-            };
-            let res = token_store.store(key, &token).map_err(AgentError::Keychain);
-            if res.is_ok() {
-                info!(under = %key, "token persisted to keychain");
-            }
-            let _ = respond.send(res);
+        AgentCommand::AllowDevice { device_id, respond } => {
+            let _ = respond.send(allow(token_store.as_ref(), &device_id));
         }
-        AgentCommand::ForgetToken { respond } => {
+        AgentCommand::ForgetDevice { respond } => {
             let serial = hub.view().device_serial;
-            let mut last_err: Option<TokenStoreError> = None;
-            if !serial.is_empty() {
-                if let Err(e) = token_store.forget(&serial) {
-                    last_err = Some(e);
-                }
-            }
-            if let Err(e) = token_store.forget(PENDING_SERIAL_PLACEHOLDER) {
-                last_err = last_err.or(Some(e));
-            }
-            let res = match last_err {
-                Some(e) => Err(AgentError::Keychain(e)),
-                None => Ok(()),
-            };
-            let _ = respond.send(res);
+            let _ = respond.send(forget_secrets(token_store.as_ref(), &serial).map_err(Into::into));
         }
         // Drag commands only mean anything inside a session, which owns the
         // drag driver and the streaming engine. Reaching here means the session
@@ -840,29 +912,43 @@ fn handle_command_idle(
     }
 }
 
-/// If the user typed a token before any device was discovered, it lives
-/// under [`PENDING_SERIAL_PLACEHOLDER`]. Once discovery surfaces a real
-/// `device_id`, copy the token under it and forget the placeholder.
-fn promote_pending_token(token_store: &dyn TokenStore, device_id: &str) {
-    let Ok(token) = token_store.load(PENDING_SERIAL_PLACEHOLDER) else {
-        return;
-    };
-    if token_store.load(device_id).is_ok() {
-        // Already have a device-keyed token; drop the placeholder.
-        let _ = token_store.forget(PENDING_SERIAL_PLACEHOLDER);
-        return;
+/// Allow `device_id`: give it a key seed, unless it already has one — a second
+/// Allow (a stale prompt, the menu fallback) must not change our identity.
+fn allow(token_store: &dyn TokenStore, device_id: &str) -> Result<(), AgentError> {
+    if !valid_device_id(device_id) {
+        return Err(AgentError::InvalidDeviceId(device_id.to_string()));
     }
-    if token_store.store(device_id, &token).is_ok() {
-        let _ = token_store.forget(PENDING_SERIAL_PLACEHOLDER);
-        info!(device_id, "promoted pending token to device-keyed entry");
+    match token_store.load(device_id) {
+        Ok(_) => return Ok(()),
+        Err(TokenStoreError::NotFound(_)) => {}
+        Err(e) => return Err(e.into()),
     }
+    let mut seed = [0u8; SEED_LEN];
+    SystemRandom::new()
+        .fill(&mut seed)
+        .map_err(|_| AgentError::Random)?;
+    token_store.store(device_id, &seed)?;
+    info!(device_id, "device allowed; created this agent's key for it");
+    Ok(())
+}
+
+/// Forget everything we hold for `device_id`, making it a new device again.
+fn forget_secrets(token_store: &dyn TokenStore, device_id: &str) -> Result<(), TokenStoreError> {
+    if device_id.is_empty() {
+        return Ok(()); // no device seen yet
+    }
+    token_store.forget(device_id)?;
+    token_store.forget(&pin_account(device_id))
 }
 
 #[derive(Debug)]
 enum SessionExit {
     Shutdown,
     Reconnect,
-    TokenInvalid,
+    /// The user forgot the device.
+    Forgotten,
+    /// The client asked the relay to close us (4003): the operator said no.
+    ClosedByClient,
     ClipboardSyncDisabled,
 }
 
@@ -884,6 +970,7 @@ const COMPLETED_QUEUE: usize = 4;
 /// planner, and applies completed inbound streams to the OS clipboard.
 async fn run_session(
     conn: Connection,
+    seed: &[u8; SEED_LEN],
     cmd_rx: &mut mpsc::UnboundedReceiver<AgentCommand>,
     token_store: &Arc<dyn TokenStore + Send + Sync>,
     hub: &Arc<StateHub>,
@@ -899,11 +986,11 @@ async fn run_session(
         }
     };
 
-    // Driver starts without peer capabilities. The Hello dance is
+    // Driver starts without peer capabilities. The handshake is
     // client-initiated: when a client connects on the other side of the
-    // relay it ships its Hello over the WS; `handle_inbound` resets state,
-    // adopts the peer's caps, and replies with our Hello.
-    // A fresh Hello later means the client reconnected — we reset again.
+    // relay it ships its ClientHello over the WS; `handle_inbound` resets
+    // state, adopts the peer's caps, and replies with our AgentHello.
+    // A fresh ClientHello later means the client reconnected — we reset again.
     let driver_bridge: Arc<dyn crate::clipboard::ClipboardSink> = bridge.clone();
     let mut driver = ClipDriver::new(driver_bridge);
     // Drag shares the streaming engine and the file machinery with the
@@ -957,6 +1044,15 @@ async fn run_session(
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     AgentCommand::Shutdown => break 'session SessionExit::Shutdown,
+                    AgentCommand::ForgetDevice { respond } => {
+                        let serial = hub.view().device_serial;
+                        let result = forget_secrets(token_store.as_ref(), &serial).map_err(Into::into);
+                        let forgotten = result.is_ok();
+                        let _ = respond.send(result);
+                        if forgotten {
+                            break 'session SessionExit::Forgotten;
+                        }
+                    }
                     AgentCommand::SetFileDestination { drag_id, dir, respond } => {
                         let result = match drag.set_destination(drag_id, dir) {
                             Ok(reqs) => {
@@ -1020,8 +1116,8 @@ async fn run_session(
                         // A fresh Hello resets all per-connection state; discard
                         // any completion queued from the previous generation so
                         // it can't clobber the OS clipboard after the reset.
-                        let was_hello = matches!(env.message, Some(envelope::Message::Hello(_)));
-                        if handle_inbound(env, &mut engine, &mut driver, &mut drag, hub, &out_tx)
+                        let was_hello = matches!(env.message, Some(envelope::Message::ClientHello(_)));
+                        if handle_inbound(env, seed, &mut engine, &mut driver, &mut drag, hub, &out_tx)
                             .await
                             .is_err()
                         {
@@ -1032,8 +1128,8 @@ async fn run_session(
                             while completed_rx.try_recv().is_ok() {}
                         }
                     }
-                    Err(TransportError::Closed(Some(4001), _)) => break 'session SessionExit::TokenInvalid,
                     Err(TransportError::Closed(Some(4002), _)) => break 'session SessionExit::ClipboardSyncDisabled,
+                    Err(TransportError::Closed(Some(4003), _)) => break 'session SessionExit::ClosedByClient,
                     Err(e) => {
                         warn!(error = %e, "WebSocket read error; reconnecting");
                         break 'session SessionExit::Reconnect;
@@ -1175,10 +1271,12 @@ async fn writer_task(mut sink: ConnSink, mut out_rx: mpsc::Receiver<Envelope>) {
 }
 
 /// Demux one inbound envelope: mutate the planner/engine and enqueue any
-/// responses on `out_tx`. A fresh `Hello` resets all per-connection state.
-/// Returns `Err(())` if the writer channel is gone (→ the session reconnects).
+/// responses on `out_tx`. A fresh `ClientHello` resets all per-connection
+/// state. Returns `Err(())` if the writer channel is gone (→ the session
+/// reconnects).
 async fn handle_inbound(
     env: Envelope,
+    seed: &[u8; SEED_LEN],
     engine: &mut StreamEngine,
     driver: &mut ClipDriver,
     drag: &mut DragDriver,
@@ -1190,25 +1288,29 @@ async fn handle_inbound(
         return Ok(());
     };
     match msg {
-        envelope::Message::Hello(hello) => {
+        envelope::Message::ClientHello(hello) => {
             engine.reset();
             driver.reset();
             drag.reset();
-            let caps = transport::parse_peer_hello(hello);
+            let caps = transport::parse_peer_capabilities(hello.capabilities);
             let supports_clipboard = caps.supports_feature(Feature::ClipboardV1);
             driver.set_peer(caps.clone());
             drag.set_peer(caps);
             info!(
                 supports_clipboard,
                 supports_drag = drag.peer_supports_drag(),
-                "peer Hello received; per-connection state reset"
+                "peer ClientHello received; per-connection state reset"
             );
             // A fresh peer can't have a drop pending on the old one.
             publish_drag_state(hub, drag);
             out_tx
-                .send(transport::build_hello())
+                .send(transport::build_agent_hello(seed, &hello.nonce))
                 .await
                 .map_err(|_| ())?;
+        }
+        envelope::Message::AgentHello(_) => {
+            // Only agents send these; one arriving here is a confused peer.
+            warn!("ignoring an AgentHello from the client side");
         }
         envelope::Message::ClipboardOffer(offer) => {
             // Inlined reps are applied inside handle_offer; the rest come back
@@ -1373,5 +1475,89 @@ mod tests {
         hub.close();
         // Closed hub returns 0 immediately for any wait_after call.
         assert_eq!(hub.wait_after(0), 0);
+    }
+
+    fn candidate(device_id: &str) -> Candidate {
+        Candidate {
+            scope_id: 0,
+            peer: "fe80::ab:cdff:fe12:3456".parse().unwrap(),
+            device_id: device_id.into(),
+            tcp_port: 7782,
+            interface: "en7".into(),
+        }
+    }
+
+    /// Poll the hub until `f` holds; the task under test runs in between.
+    async fn until(hub: &StateHub, f: impl Fn(&AgentStateView) -> bool) {
+        for _ in 0..400 {
+            if f(&hub.view()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("state never matched: {:?}", hub.view());
+    }
+
+    #[tokio::test]
+    async fn wait_until_allowed_prompts_follows_beacons_and_keeps_the_key() {
+        let hub = StateHub::new();
+        let store: Arc<dyn TokenStore + Send + Sync> =
+            Arc::new(crate::secrets::InMemoryStore::default());
+        let (beacon_tx, mut beacon_rx) = mpsc::channel(4);
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let waiter = {
+            let (hub, store) = (Arc::clone(&hub), Arc::clone(&store));
+            tokio::spawn(async move {
+                let note = Some("why".to_string());
+                wait_until_allowed(
+                    candidate("dev-x"),
+                    note,
+                    &mut beacon_rx,
+                    &mut cmd_rx,
+                    &store,
+                    &hub,
+                )
+                .await
+            })
+        };
+
+        // Not allowed yet: Pairing, with what the prompt shows.
+        until(&hub, |s| {
+            s.kind == AgentStateKind::Pairing && s.device_serial == "dev-x"
+        })
+        .await;
+        let view = hub.view();
+        assert_eq!(view.device_mac.as_deref(), Some("02:ab:cd:12:34:56"));
+        assert_eq!(view.device_interface, "en7");
+        assert_eq!(view.last_message.as_deref(), Some("why"));
+
+        // A beacon with a spoofing id is ignored; a different device takes
+        // over the prompt (without the first device's note).
+        beacon_tx.send(candidate("bad\nid")).await.unwrap();
+        beacon_tx.send(candidate("dev-y")).await.unwrap();
+        until(&hub, |s| {
+            s.device_serial == "dev-y" && s.last_message.is_none()
+        })
+        .await;
+
+        // Allowing it hands back its key…
+        let (tx, rx) = oneshot::channel();
+        cmd_tx
+            .send(AgentCommand::AllowDevice {
+                device_id: "dev-y".into(),
+                respond: tx,
+            })
+            .unwrap();
+        rx.await.unwrap().unwrap();
+        let (allowed, seed) = waiter.await.unwrap().unwrap();
+        assert_eq!(allowed.device_id, "dev-y");
+
+        // …and allowing again (a stale prompt) keeps the same identity.
+        allow(store.as_ref(), "dev-y").unwrap();
+        assert_eq!(store.load("dev-y").unwrap(), seed);
+        assert!(matches!(
+            allow(store.as_ref(), "x/relay-pin"),
+            Err(AgentError::InvalidDeviceId(_))
+        ));
     }
 }

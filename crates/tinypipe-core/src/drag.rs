@@ -44,8 +44,8 @@
 //! prompt: a headless target has nowhere to show a dialog, and the "ask once
 //! then remember" policy differs per platform. Instead a dropped drag surfaces
 //! as [`PendingDrop`] on `AgentStateView.pending_destination`, and the platform
-//! layer answers with `Agent::set_file_destination` (mirroring how pairing
-//! surfaces a token prompt). Everything about *where* files go — prompt,
+//! layer answers with `Agent::set_file_destination` (mirroring how a new
+//! device surfaces an allow prompt). Everything about *where* files go — prompt,
 //! remembered folder, "don't ask again" — lives in the platform layer.
 
 use std::collections::BTreeMap;

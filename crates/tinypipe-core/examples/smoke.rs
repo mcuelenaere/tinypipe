@@ -1,11 +1,11 @@
 //! Smoke test for the KVM clipboard relay.
 //!
-//! ```text
-//! # First-time pair (token from the KVM's web UI → stored in OS keychain):
-//! cargo run -p tinypipe-core --example smoke -- \
-//!     --token AAAAA-BBBBB-CCCCC-DDDDD-...
+//! Running smoke is consent: it allows whatever device it finds, without the
+//! prompt the apps show (which creates the agent's key for that device in the
+//! OS keychain, same as clicking Allow).
 //!
-//! # Subsequent runs reuse the cached token from the keychain.
+//! ```text
+//! # Discover a device and connect:
 //! cargo run -p tinypipe-core --example smoke
 //!
 //! # Skip discovery and point at one specific device:
@@ -21,15 +21,9 @@
 //! cargo run -p tinypipe-core --example smoke -- --autostart enable
 //! cargo run -p tinypipe-core --example smoke -- --autostart status
 //! cargo run -p tinypipe-core --example smoke -- --autostart disable
-//!
-//! # Drop the cached token from the OS keychain and exit:
-//! cargo run -p tinypipe-core --example smoke -- --forget-token
 //! ```
 //!
 //! Set `RUST_LOG=tinypipe_core=debug,smoke=debug` for verbose tracing.
-//!
-//! TLS verification is intentionally disabled — USB is point-to-point and
-//! the pairing token authenticates the KVM device.
 
 use std::net::Ipv6Addr;
 use std::path::PathBuf;
@@ -73,11 +67,6 @@ fn scope_id_for(interface: &str) -> Option<u32> {
 #[derive(Parser, Debug)]
 #[command(name = "smoke", about = "tinypipe KVM relay smoke test")]
 struct Args {
-    /// Base32 pairing token from the KVM's web UI. Stored in the OS
-    /// keychain for future runs.
-    #[arg(long)]
-    token: Option<String>,
-
     /// On first AUTHENTICATED, copy this text to the OS clipboard so the
     /// agent offers it to the KVM device.
     #[arg(long)]
@@ -99,10 +88,6 @@ struct Args {
     /// Configure autostart-on-login instead of running the agent.
     #[arg(long, value_enum)]
     autostart: Option<AutostartCmd>,
-
-    /// Drop the cached token from the OS keychain and exit.
-    #[arg(long)]
-    forget_token: bool,
 
     /// Max seconds to wait for AUTHENTICATED before exiting (0 = forever).
     #[arg(long, default_value_t = 30)]
@@ -170,10 +155,11 @@ fn real_main() -> Result<()> {
                 scope_id,
                 peer: *addr,
                 // device_id of "target" — under --target we're a one-off
-                // test, not a paired install; the agent will use this as
-                // the keychain account.
+                // test, not a real install; the agent keys its keychain
+                // entries by it.
                 device_id: "target".to_string(),
                 tcp_port: *port,
+                interface: iface.clone(),
             };
             tx.try_send(candidate.clone())
                 .expect("initial static beacon send");
@@ -189,19 +175,6 @@ fn real_main() -> Result<()> {
     };
 
     let agent = Agent::start_with(store, beacon_rx);
-
-    // --forget-token: act and exit.
-    if args.forget_token {
-        agent.forget_token().context("forget token")?;
-        info!("token cleared");
-        return Ok(());
-    }
-
-    // --token: persist and let the supervisor pick it up.
-    if let Some(s) = &args.token {
-        agent.submit_token(s).context("submit token")?;
-        info!("token persisted to keychain");
-    }
 
     // Wait for AUTHENTICATED (or timeout) so the --send-* flags fire after
     // the WS is fully up.
@@ -219,6 +192,12 @@ fn real_main() -> Result<()> {
         info!(?s.kind, device = %s.device_serial, msg = ?s.last_message, "agent state");
         if s.kind == AgentStateKind::Authenticated {
             break;
+        }
+        if s.kind == AgentStateKind::Pairing {
+            agent
+                .allow_device(&s.device_serial)
+                .context("allow device")?;
+            info!(device = %s.device_serial, "allowed the device");
         }
         if let Some(d) = deadline {
             if std::time::Instant::now() >= d {

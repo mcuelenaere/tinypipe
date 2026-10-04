@@ -1,6 +1,6 @@
 //! Settings window.
 //!
-//! Status read-out, autostart checkbox, and a "Forget pairing token" button.
+//! Status read-out, autostart checkbox, and a "Forget this device" button.
 //! Status / device fields refresh from `Agent::state()` once on open;
 //! they're informational only — the live state changes in the tray tooltip.
 
@@ -68,7 +68,7 @@ pub struct SettingsUi {
     )]
     pairing_header: nwg::Label,
 
-    #[nwg_control(text: "Forget pairing token", position: (20, 210), size: (180, 28))]
+    #[nwg_control(text: "Forget this device", position: (20, 210), size: (180, 28))]
     #[nwg_events(OnButtonClick: [SettingsUi::on_forget])]
     forget_button: nwg::Button,
 
@@ -131,8 +131,8 @@ impl SettingsUi {
     fn on_forget(&self) {
         let borrow = self.agent.borrow();
         let Some(agent) = borrow.as_ref() else { return };
-        if let Err(e) = agent.forget_token() {
-            warn!(error = %e, "forget_token failed");
+        if let Err(e) = agent.forget_device() {
+            warn!(error = %e, "forget_device failed");
             self.error_label.set_text(&format!("{e}"));
         } else {
             self.error_label.set_text("");
@@ -148,7 +148,7 @@ impl SettingsUi {
 fn state_label(state: &AgentStateView) -> &'static str {
     match state.kind {
         AgentStateKind::Absent => "KVM device not detected",
-        AgentStateKind::Pairing => "Waiting for pairing",
+        AgentStateKind::Pairing => "Waiting for approval",
         AgentStateKind::Connecting => "Connecting…",
         AgentStateKind::Authenticated => "Connected",
         AgentStateKind::Transient => "Reconnecting…",

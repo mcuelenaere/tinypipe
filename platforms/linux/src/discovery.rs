@@ -88,19 +88,23 @@ fn handle_resolved(resolved: &mdns_sd::ResolvedService, tx: &mpsc::Sender<Candid
     // Each `ScopedIp::V6` carries the interface index it was learnt on,
     // which is exactly what `transport::open` wants for the outbound
     // TCP connect to `fe80::xxx`.
-    let (peer, scope_id) = match resolved.get_addresses().iter().find_map(|ip| match ip {
-        ScopedIp::V6(v6) if is_usb_link_local(v6.addr()) => Some((*v6.addr(), v6.scope_id().index)),
-        _ => None,
-    }) {
-        Some(p) => p,
-        None => {
-            debug!(
-                host = %resolved.get_hostname(),
-                "dropping mDNS instance — no link-local IPv6 in resolved address set"
-            );
-            return true;
-        }
-    };
+    let (peer, scope_id, interface) =
+        match resolved.get_addresses().iter().find_map(|ip| match ip {
+            ScopedIp::V6(v6) if is_usb_link_local(v6.addr()) => {
+                let scope = v6.scope_id();
+                Some((*v6.addr(), scope.index, scope.name.clone()))
+            }
+            _ => None,
+        }) {
+            Some(p) => p,
+            None => {
+                debug!(
+                    host = %resolved.get_hostname(),
+                    "dropping mDNS instance — no link-local IPv6 in resolved address set"
+                );
+                return true;
+            }
+        };
 
     // TXT records: device_id (required) + protocol_version (required, "1").
     let txt = resolved.get_properties();
@@ -129,6 +133,7 @@ fn handle_resolved(resolved: &mdns_sd::ResolvedService, tx: &mpsc::Sender<Candid
         peer,
         device_id,
         tcp_port: port,
+        interface,
     };
     debug!(
         scope_id = candidate.scope_id,

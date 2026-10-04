@@ -5,13 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "tinypipe wire-protocol primitives for the KVM clipboard relay (prost-generated Envelope, token, MIME helpers)."
+description = "tinypipe wire-protocol primitives for the KVM clipboard relay (prost-generated Envelope, MIME helpers)."
 build = "build.rs"
 
 [dependencies]
-data-encoding = "2"
 thiserror = "2"
-getrandom = "0.4"
 prost = "0.14"
 
 [build-dependencies]

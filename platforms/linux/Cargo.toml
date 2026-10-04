@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "tinypipe agent for Linux: GTK4 tray + pair / settings dialogs."
+description = "tinypipe agent for Linux: GTK4 tray + allow prompt / settings dialogs."
 
 [[bin]]
 name = "tinypipe-linux"

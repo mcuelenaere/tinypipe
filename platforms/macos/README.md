@@ -38,8 +38,9 @@ xcodebuild -project TinypipeApp.xcodeproj -scheme TinypipeApp \
 
 The menu-bar icon should appear in the top-right of your menu bar (no Dock
 icon — `LSUIElement=true` in the auto-generated Info.plist). Click it to
-see the connection state; choose **Pair…** to enter the KVM device's
-pairing token.
+see the connection state. When a KVM device shows up for the first time,
+tinypipe asks whether to allow it; if you said no, **Connect to KVM device**
+in the menu connects anyway.
 
 ## First-connect macOS prompts
 
@@ -69,7 +70,7 @@ platforms/macos/
 ├── Sources/
 │   └── TinypipeApp/                         # the hand-written SwiftUI app
 │       ├── TinypipeApp.swift                # @main, MenuBarExtra, Window scenes
-│       ├── PairWindow.swift                 # focused TextField for the typed token
+│       ├── DevicePrompt.swift               # "Allow KVM device to connect?" alert
 │       └── SettingsWindow.swift             # autostart toggle + status pane
 └── scripts/
     └── build-macos-package.sh               # cargo + lipo + create_package → TinypipeFFI/

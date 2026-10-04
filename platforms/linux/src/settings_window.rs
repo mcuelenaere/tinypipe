@@ -1,4 +1,4 @@
-//! Settings window: status read-out, autostart checkbox, forget-token.
+//! Settings window: status read-out, autostart checkbox, forget-device.
 //!
 //! Status values are read once on open via `Agent::state()`. The window is
 //! transient — the user re-opens it to see fresh values. The live state
@@ -63,14 +63,14 @@ pub fn show(app: &Application, agent: Rc<Agent>) {
 
     // -------- Pairing section --------
     vbox.append(&section_header("Pairing"));
-    let forget_btn = Button::with_label("Forget pairing token");
+    let forget_btn = Button::with_label("Forget this device");
     forget_btn.set_sensitive(state.kind == AgentStateKind::Authenticated);
     {
         let agent = Rc::clone(&agent);
         let window = window.clone();
         forget_btn.connect_clicked(move |_| {
-            if let Err(e) = agent.forget_token() {
-                warn!(error = %e, "forget_token failed");
+            if let Err(e) = agent.forget_device() {
+                warn!(error = %e, "forget_device failed");
             } else {
                 window.close();
             }
@@ -98,7 +98,7 @@ fn label_line(text: &str) -> Label {
 fn state_label(state: &AgentStateView) -> &'static str {
     match state.kind {
         AgentStateKind::Absent => "KVM device not detected",
-        AgentStateKind::Pairing => "Waiting for pairing",
+        AgentStateKind::Pairing => "Waiting for approval",
         AgentStateKind::Connecting => "Connecting…",
         AgentStateKind::Authenticated => "Connected",
         AgentStateKind::Transient => "Reconnecting…",

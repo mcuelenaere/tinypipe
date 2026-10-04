@@ -1,13 +1,13 @@
 # tinypipe — Linux app
 
-Tray-resident agent for Linux desktops. GTK4 windows for pair / settings, plus a status icon implemented as a pure-Rust StatusNotifierItem (the `ksni` crate, speaking SNI/DBusMenu directly over zbus — no appindicator library involved).
+Tray-resident agent for Linux desktops. GTK4 dialogs for the allow prompt / settings, plus a status icon implemented as a pure-Rust StatusNotifierItem (the `ksni` crate, speaking SNI/DBusMenu directly over zbus — no appindicator library involved).
 
 > Wire protocol, discovery (mDNS), and transport details live in the [tinypipe-protocol crate](../../crates/tinypipe-protocol/). This README covers Linux-specific build, deps, and quirks only.
 
 ## Quick start (on a Linux box)
 
 ```bash
-# Build deps (Debian/Ubuntu) — libgtk-4 for the pair / settings windows,
+# Build deps (Debian/Ubuntu) — libgtk-4 for the allow prompt / settings window,
 # protobuf-compiler for the protocol crate's prost-build step. The tray
 # (ksni) and the Secret Service keyring store are pure Rust over zbus and
 # need no system libraries.
@@ -26,7 +26,7 @@ Right-click the tray icon to see the menu.
 
 ## Required system pieces
 
-- **`libgtk-4` ≥ 4.10** — toolkit for the pair / settings windows.
+- **`libgtk-4` ≥ 4.10** — toolkit for the allow prompt and settings window.
 - **A StatusNotifierItem host** — the desktop component (`StatusNotifierWatcher` on the session bus) that displays SNI tray icons. Without one the agent still runs; the icon appears as soon as a host comes online.
   - **GNOME** does **not** ship SNI support by default. Install [`gnome-shell-extension-appindicator`](https://extensions.gnome.org/extension/615/appindicator-support/) (sometimes packaged as `gnome-shell-extension-appindicator` or `gnome-shell-extensions-appindicator-support`) and enable it. Without the extension the agent runs but the icon is invisible.
   - KDE Plasma, Cinnamon, Xfce, Budgie, sway with `waybar`'s `tray` module, etc. all host SNI icons natively.
@@ -47,9 +47,8 @@ platforms/linux/
 ├── Cargo.toml               # gtk4 / glib / ksni target.cfg(target_os="linux")
 ├── src/
 │   ├── main.rs              # entry: tracing init + #[cfg(target_os="linux")] dispatch
-│   ├── linux_impl.rs        # GTK4 Application, ksni tray, 500ms agent state poll
-│   ├── pair_window.rs       # gtk4::ApplicationWindow + Entry + Submit
-│   └── settings_window.rs   # status read-out + autostart CheckButton + forget-token
+│   ├── linux_impl.rs        # GTK4 Application, ksni tray, 500ms agent state poll, allow prompt
+│   └── settings_window.rs   # status read-out + autostart CheckButton + forget-device
 └── README.md
 ```
 

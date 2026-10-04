@@ -61,13 +61,16 @@ pub fn envelope_with(msg: envelope::Message) -> Envelope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v1::{Compression, Feature, Hello};
+    use crate::v1::{Capabilities, ClientHello, Compression, Feature};
 
     fn hello_envelope() -> Envelope {
-        envelope_with(envelope::Message::Hello(Hello {
+        envelope_with(envelope::Message::ClientHello(ClientHello {
             user_agent: "tinypipe/test".into(),
-            supported_compressions: vec![Compression::None as i32, Compression::Deflate as i32],
-            supported_features: vec![Feature::ClipboardV1 as i32],
+            capabilities: Some(Capabilities {
+                supported_compressions: vec![Compression::None as i32, Compression::Deflate as i32],
+                supported_features: vec![Feature::ClipboardV1 as i32],
+            }),
+            nonce: vec![7; 32],
         }))
     }
 
@@ -79,12 +82,14 @@ mod tests {
         assert_eq!(back.version, 1);
         let msg = back.message.unwrap();
         match msg {
-            envelope::Message::Hello(h) => {
+            envelope::Message::ClientHello(h) => {
                 assert_eq!(h.user_agent, "tinypipe/test");
-                assert_eq!(h.supported_compressions.len(), 2);
-                assert_eq!(h.supported_features.len(), 1);
+                let caps = h.capabilities.unwrap();
+                assert_eq!(caps.supported_compressions.len(), 2);
+                assert_eq!(caps.supported_features.len(), 1);
+                assert_eq!(h.nonce, vec![7; 32]);
             }
-            other => panic!("expected Hello, got {other:?}"),
+            other => panic!("expected ClientHello, got {other:?}"),
         }
     }
 
